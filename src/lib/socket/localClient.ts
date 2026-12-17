@@ -161,7 +161,7 @@ export class LocalMultiplayerClient {
               this.sendCtrl({ t: 'ping', ts: performance.now() });
             }, PING_MS);
             netlog('guest.connected', resume ? 'resumed link' : '');
-            if (resume) this.sendCtrl({ t: 'ready', ver: PROTOCOL_VERSION, resume: true });
+            if (resume) this.sendCtrl({ t: 'ready', ver: PROTOCOL_VERSION, resume: true, slot: this.matchConfig?.slot });
             else this.onConnected?.();
             resolve();
           };
@@ -270,6 +270,14 @@ export class LocalMultiplayerClient {
       }
       case 'badver':
         this.fatal(RELOAD_MSG);
+        break;
+      case 'full':
+        this.fatal('Room full. All the seats in this game are taken.');
+        break;
+      case 'abort':
+        this.inMatch = false;
+        this.matchConfig = null;
+        this.onCtrlMsg?.(msg);
         break;
       case 'resume':
         if (this.reconnecting) {

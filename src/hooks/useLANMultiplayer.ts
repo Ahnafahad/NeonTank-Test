@@ -13,7 +13,8 @@ export interface LANMultiplayerState {
   error: string | null;
   latency: number;
   isReady: boolean;
-  guestId: string | null;
+  roster: string[]; // host: nicknames of the guests in the room, in seat order ('' = still introducing itself)
+  maxGuests: number; // host: guests this room waits for (1 = 1v1, 3 = 2v2)
 }
 
 const INITIAL: LANMultiplayerState = {
@@ -23,7 +24,8 @@ const INITIAL: LANMultiplayerState = {
   error: null,
   latency: 0,
   isReady: false,
-  guestId: null,
+  roster: [],
+  maxGuests: 1,
 };
 
 export function useLANMultiplayer() {
@@ -50,20 +52,23 @@ export function useLANMultiplayer() {
   }, []);
 
   // Start hosting
-  const startHosting = useCallback(async () => {
+  const startHosting = useCallback(async (teamSize: 1 | 2 = 1) => {
     teardown();
     const server = new LocalMultiplayerServer();
     serverRef.current = server;
     try {
-      setState({ ...INITIAL, role: 'host', status: 'connecting' });
+      setState({ ...INITIAL, role: 'host', status: 'connecting', maxGuests: teamSize * 2 - 1 });
+      let started = false; // the start message went out; a guest leaving now cancels it
 
-      server.onGuestJoined((guestId) => {
+      server.onRoster(() => {
         if (serverRef.current !== server) return;
-        setState((prev) => ({ ...prev, guestId, error: null }));
+        setState((prev) => ({ ...prev, roster: server.roster().map((r) => r.nick), error: null }));
       });
       server.onGuestLeft(() => {
         if (serverRef.current !== server) return;
-        setState((prev) => ({ ...prev, isReady: false, guestId: null, latency: 0 }));
+        if (started) server.abortStart();
+        started = false;
+        setState((prev) => ({ ...prev, isReady: false, latency: 0 }));
       });
       server.onSignalLost((message) => {
         if (serverRef.current !== server) return;
@@ -75,18 +80,18 @@ export function useLANMultiplayer() {
         setState((prev) => ({
           ...prev,
           isReady: false,
-          guestId: null,
           error: 'Your opponent is on a different version of the game. Ask them to reload the page.',
         }));
       });
       server.onGuestReady(() => {
-        if (serverRef.current !== server) return;
-        // Announce seed + our gameplay settings so both sides play the same match
-        server.startMatch(useSettingsStore.getState());
+        if (serverRef.current !== server || !server.allReady()) return;
+        // Every seat is filled and ready: announce seed + our gameplay settings so everyone plays the same match
+        started = true;
+        server.startMatch(useSettingsStore.getState(), teamSize);
         setState((prev) => ({ ...prev, isReady: true }));
       });
 
-      await server.startHosting();
+      await server.startHosting(teamSize);
       if (serverRef.current !== server) return '';
 
       const roomCode = server.getRoomCode();
@@ -141,8 +146,9 @@ export function useLANMultiplayer() {
         setState((prev) => ({ ...prev, status: 'error', error: error.message, isReady: false }));
       });
       client.onCtrl((msg) => {
-        if (clientRef.current !== client || msg.t !== 'start') return;
-        setState((prev) => ({ ...prev, isReady: true }));
+        if (clientRef.current !== client) return;
+        if (msg.t === 'start') setState((prev) => ({ ...prev, isReady: true }));
+        else if (msg.t === 'abort') setState((prev) => ({ ...prev, isReady: false }));
       });
 
       // client.connect() enforces its own timeout and rejects with a readable message

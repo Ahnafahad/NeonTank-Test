@@ -24,7 +24,7 @@ class Sfx {
   private noise: AudioBuffer | null = null;
   private voices = 0;
   private last: Record<string, number> = {};
-  private charge: ({ osc: OscillatorNode; gain: GainNode } | null)[] = [null, null];
+  private charge: ({ osc: OscillatorNode; gain: GainNode } | null)[] = [null, null, null, null];
   private musicWanted = false;
   private musicTimer: number | null = null;
   private nextStep = 0;
@@ -154,7 +154,7 @@ class Sfx {
   }
 
   /** Called every frame for each tank: pitch (and level) rise with the charge fraction. */
-  chargeLevel(i: 0 | 1, frac: number, own: boolean): void {
+  chargeLevel(i: number, frac: number, own: boolean): void {
     const ac = this.ready();
     const c = this.charge[i];
     if (!ac || frac <= 0) {

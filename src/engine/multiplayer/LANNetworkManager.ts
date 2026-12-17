@@ -1,7 +1,7 @@
 import { LocalMultiplayerServer, type CtrlMsg } from '../../lib/socket/localServer';
 import { LocalMultiplayerClient } from '../../lib/socket/localClient';
 import { netlog, getRoute, type Route } from '../../lib/socket/netlog';
-import type { MatchConfig } from './matchConfig';
+import { parseMatchConfig, type MatchConfig } from './matchConfig';
 import {
   MSG_INPUT,
   MSG_SNAPSHOT,
@@ -16,20 +16,21 @@ import {
 export type LANRole = 'host' | 'guest';
 
 export interface LANNetworkCallbacks {
-  onInputs?: (latestSeq: number, inputs: NetInput[]) => void; // host: guest inputs
+  onInputs?: (slot: number, latestSeq: number, inputs: NetInput[]) => void; // host: one guest's inputs
   onSnapshot?: (snapshot: NetSnapshot) => void; // guest: authoritative host state
   onGameOver?: (winner: 1 | 2, scores: { p1: number; p2: number }, over: boolean) => void; // guest: a round ended (over = series decided)
   onRound?: (t0: number) => void; // guest: the host started the next round
   onStart?: (cfg: MatchConfig) => void; // a (re)match is starting
   onRematch?: () => void; // opponent asked for a rematch
-  onConnectionLost?: () => void;
+  onConnectionLost?: (reason?: string) => void; // the match cannot go on (1v1: the opponent left; 2v2 host: everyone left; 2v2 guest: the host left)
+  onSlotLeft?: (slot: number) => void; // 2v2: a guest left for good, its tank is out and the match goes on
   /** The opponent's link state: dropped and redialing, or switched away / back (backgrounded tab). */
   onPeerStatus?: (status: 'reconnecting' | 'ok' | 'away') => void;
 }
 
 /**
- * Host-authoritative P2P game link (PeerJS). The host runs the simulation and sends
- * snapshots; the guest sends inputs. Binary game data goes over the unreliable 'fast'
+ * Host-authoritative P2P game link (PeerJS), star topology: 1 guest (1v1) or 3 (2v2). The host runs the
+ * simulation and sends snapshots to every guest; each guest sends inputs. Binary game data goes over the unreliable 'fast'
  * channel, everything else over the reliable 'ctrl' channel.
  */
 export class LANNetworkManager {
@@ -37,26 +38,29 @@ export class LANNetworkManager {
   private server: LocalMultiplayerServer | null = null;
   private client: LocalMultiplayerClient | null = null;
   private callbacks: LANNetworkCallbacks = {};
-  private assignedTankId: number;
   private wantRematch = false;
+  private rematchSlots = new Set<number>(); // host: guests that asked for a rematch
   private peerWantsRematch = false;
   private hostSettings: object = {};
   private decodeErrors = 0;
+  // host: who is making the match pause (a tab in the background / a link in its reconnect grace)
+  private hostAway = false;
+  private awaySlots = new Set<number>();
+  private lostSlots = new Set<number>();
 
   constructor(role: LANRole, serverOrClient: LocalMultiplayerServer | LocalMultiplayerClient) {
     this.role = role;
-    this.assignedTankId = role === 'host' ? 1 : 2;
 
     if (role === 'host' && serverOrClient instanceof LocalMultiplayerServer) {
       this.server = serverOrClient;
-      serverOrClient.onFastData((buf) => this.onFast(buf));
+      serverOrClient.onFastData((slot, buf) => this.onFast(buf, slot));
       serverOrClient.onCtrl((msg) => this.onCtrl(msg));
-      serverOrClient.onGuestLeft(() => this.callbacks.onConnectionLost?.());
-      serverOrClient.onGuestLost(() => this.callbacks.onPeerStatus?.('reconnecting'));
-      serverOrClient.onGuestResumed(() => this.callbacks.onPeerStatus?.('ok'));
+      serverOrClient.onGuestLeft((slot) => this.guestGone(slot));
+      serverOrClient.onGuestLost((slot) => { this.lostSlots.add(slot); this.peerState(); });
+      serverOrClient.onGuestResumed((slot) => { this.lostSlots.delete(slot); this.peerState(); });
     } else if (role === 'guest' && serverOrClient instanceof LocalMultiplayerClient) {
       this.client = serverOrClient;
-      serverOrClient.onFastData((buf) => this.onFast(buf));
+      serverOrClient.onFastData((buf) => this.onFast(buf, 0));
       serverOrClient.onCtrl((msg) => this.onCtrl(msg));
       serverOrClient.onDisconnect(() => this.callbacks.onConnectionLost?.());
       serverOrClient.onReconnectStart(() => this.callbacks.onPeerStatus?.('reconnecting'));
@@ -66,12 +70,12 @@ export class LANNetworkManager {
     }
   }
 
-  private onFast(buf: ArrayBuffer): void {
+  private onFast(buf: ArrayBuffer, slot: number): void {
     try {
       const type = msgType(buf);
       if (type === MSG_INPUT && this.server) {
         const { latestSeq, inputs } = decodeInputs(buf);
-        this.callbacks.onInputs?.(latestSeq, inputs);
+        this.callbacks.onInputs?.(slot, latestSeq, inputs);
       } else if (type === MSG_SNAPSHOT && this.client) {
         this.callbacks.onSnapshot?.(decodeSnapshot(buf));
       }
@@ -88,10 +92,18 @@ export class LANNetworkManager {
     switch (msg.t) {
       case 'start':
         this.wantRematch = this.peerWantsRematch = false;
-        this.callbacks.onStart?.(this.client?.matchConfig ?? { seed: msg.seed, settings: msg.settings, swap: false, hostNick: '', guestNick: '' });
+        this.rematchSlots.clear();
+        this.callbacks.onStart?.(this.client?.matchConfig ?? parseMatchConfig(msg.seed, msg.settings, msg) ?? { seed: msg.seed, settings: msg.settings, swap: false, nicks: [], teamSize: 1, slot: 1 });
         break;
       case 'away':
-        this.callbacks.onPeerStatus?.(msg.away ? 'away' : 'ok');
+        if (this.server) {
+          if (msg.away) this.awaySlots.add(msg.slot ?? 0);
+          else this.awaySlots.delete(msg.slot ?? 0);
+          this.peerState();
+        } else this.callbacks.onPeerStatus?.(msg.away ? (msg.rc ? 'reconnecting' : 'away') : 'ok');
+        break;
+      case 'gone':
+        this.callbacks.onSlotLeft?.(msg.slot);
         break;
       case 'gameover':
         this.callbacks.onGameOver?.(msg.winner, msg.scores, msg.over !== false);
@@ -101,10 +113,43 @@ export class LANNetworkManager {
         break;
       case 'rematch':
         this.peerWantsRematch = true;
+        if (this.server && msg.slot) this.rematchSlots.add(msg.slot);
         this.callbacks.onRematch?.();
-        if (this.wantRematch && this.server) this.startMatch(this.hostSettings);
+        this.maybeRematch();
         break;
     }
+  }
+
+  /** Host: recompute who pauses the match, tell this screen and every guest. */
+  private peerState(): void {
+    if (!this.server) return;
+    const rc = this.lostSlots.size > 0;
+    const away = this.awaySlots.size > 0;
+    this.callbacks.onPeerStatus?.(rc ? 'reconnecting' : away ? 'away' : 'ok');
+    this.server.sendCtrl({ t: 'away', away: rc || away || this.hostAway, rc });
+  }
+
+  /** Host: a guest left for good. */
+  private guestGone(slot: number): void {
+    const server = this.server;
+    if (!server) return;
+    this.lostSlots.delete(slot);
+    this.awaySlots.delete(slot);
+    this.rematchSlots.delete(slot);
+    if (!server.liveSlots().length && ![1, 2, 3].some((s) => server.hasGrace(s))) return void this.callbacks.onConnectionLost?.();
+    if (server.maxGuestCount() === 1) return void this.callbacks.onConnectionLost?.();
+    server.sendCtrl({ t: 'gone', slot });
+    this.callbacks.onSlotLeft?.(slot);
+    this.peerState();
+    this.maybeRematch();
+  }
+
+  /** Host: start the next match once the host and every guest still here have asked for it. */
+  private maybeRematch(): void {
+    const server = this.server;
+    if (!server || !this.wantRematch) return;
+    const live = server.liveSlots();
+    if (live.length && live.every((s) => this.rematchSlots.has(s))) this.startMatch(this.hostSettings);
   }
 
   /** Merge handlers; pass `undefined` for a key to clear it. */
@@ -116,8 +161,9 @@ export class LANNetworkManager {
     return this.role;
   }
 
+  /** Tank id (1-based slot): the host drives tank 1, a guest the tank of its seat. */
   public getAssignedTankId(): number {
-    return this.assignedTankId;
+    return this.server ? 1 : (this.client?.matchConfig?.slot ?? 1) + 1;
   }
 
   public isHost(): boolean {
@@ -132,19 +178,34 @@ export class LANNetworkManager {
     return (this.server ?? this.client)?.matchConfig ?? null;
   }
 
+  /** 0 = host, 1..3 = guest seat. */
+  public getSlot(): number {
+    return this.getAssignedTankId() - 1;
+  }
+
+  /** 1 / 2: the team (A = cyan, B = orange) this peer plays for. */
+  public getMyTeam(): 1 | 2 {
+    const cfg = this.getMatchConfig();
+    const slot = this.getSlot();
+    return (cfg?.teamSize === 2 ? slot >> 1 : slot) === 0 ? 1 : 2;
+  }
+
   /** Guest -> host: the last few inputs (redundancy covers a dropped packet). */
   public sendInputs(latestSeq: number, inputs: NetInput[]): void {
     this.client?.sendFast(encodeInputs(latestSeq, inputs));
   }
 
-  /** Host -> guest: an already-encoded snapshot. */
-  public sendSnapshot(buf: ArrayBuffer): void {
-    this.server?.sendFast(buf);
+  /** Host -> every guest: an already-encoded snapshot; `ackOf(slot)` is that guest's own input ack. */
+  public sendSnapshot(buf: ArrayBuffer, ackOf: (slot: number) => number): void {
+    this.server?.sendFast(buf, ackOf);
   }
 
-  /** This tab went to the background (or came back): tell the opponent so they pause instead of freezing. */
+  /** This tab went to the background (or came back): tell the others so they pause instead of freezing. */
   public sendAway(away: boolean): void {
-    (this.server ?? this.client)?.sendCtrl({ t: 'away', away });
+    if (this.server) {
+      this.hostAway = away;
+      this.peerState();
+    } else this.client?.sendCtrl({ t: 'away', away });
   }
 
   public getRoute(): Route {
@@ -162,21 +223,23 @@ export class LANNetworkManager {
     this.server?.sendCtrl({ t: 'round', t0 });
   }
 
-  /** Host: begin a new match (fresh seed) and tell the guest. */
+  /** Host: begin a new match (fresh seed) and tell the guests. */
   public startMatch(settings: object): void {
     if (!this.server) return;
     const cfg = this.server.startMatch(settings);
     this.wantRematch = this.peerWantsRematch = false;
+    this.rematchSlots.clear();
     this.callbacks.onStart?.(cfg);
   }
 
-  /** Either side clicked Rematch. The host starts the match once both have asked. */
+  /** Anyone clicked Rematch. The host starts the match once it and every guest have asked. */
   public requestRematch(settings: object): void {
     this.wantRematch = true;
     if (this.server) {
       this.hostSettings = settings;
-      if (this.peerWantsRematch) this.startMatch(settings);
-      else this.server.sendCtrl({ t: 'rematch' });
+      if (this.server.liveSlots().length < this.server.maxGuestCount()) return void this.callbacks.onConnectionLost?.('A player has left, so there is no rematch. Host a new room to play again.');
+      this.server.sendCtrl({ t: 'rematch' });
+      this.maybeRematch();
     } else {
       this.client?.sendCtrl({ t: 'rematch' });
     }

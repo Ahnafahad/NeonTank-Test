@@ -106,17 +106,17 @@ export class Fx {
   private mrecs: MRec[] = Array.from({ length: 24 }, () => ({ ref: null, stamp: 0, x: 0, y: 0 }));
 
   // per-tank state
-  private flash = [0, 0];
-  private kick = [0, 0];
-  private prevHp = [0, 0];
-  private prevDead = [false, false];
-  private prevDash = [0, 0];
-  private pwEnd = [0, 0];
-  private pwDur = [1, 1];
-  private pwColor = ['#fff', '#fff'];
-  private hitDx = [0, 0];
-  private hitDy = [0, 0];
-  private muzzleStamp = [0, 0];
+  private flash = [0, 0, 0, 0];
+  private kick = [0, 0, 0, 0];
+  private prevHp = [0, 0, 0, 0];
+  private prevDead = [false, false, false, false];
+  private prevDash = [0, 0, 0, 0];
+  private pwEnd = [0, 0, 0, 0];
+  private pwDur = [1, 1, 1, 1];
+  private pwColor = ['#fff', '#fff', '#fff', '#fff'];
+  private hitDx = [0, 0, 0, 0];
+  private hitDy = [0, 0, 0, 0];
+  private muzzleStamp = [0, 0, 0, 0];
   private crateHp = new Float32Array(0);
   private crateOn: boolean[] = [];
 
@@ -134,7 +134,7 @@ export class Fx {
   private lowHp = 0;
   private lastCount = -1;
   private goUntil = 0;
-  private beat: { until: number; winner: number; s1: number; s2: number; lost: boolean; t: number } | null = null;
+  private beat: { until: number; winner: number; s1: number; s2: number; lost: boolean; t: number; label: string } | null = null;
 
   /** Settings snapshot, refreshed once per frame. */
   public reduce = false;
@@ -147,6 +147,8 @@ export class Fx {
   private trailLen = 8;
   /** Which tank the local screen "is": 0 = P1, 1 = P2, -1 = both (hot-seat). */
   public viewer = -1;
+  /** The viewer's team (0 / 1; = the viewer's tank index in 1v1), -1 when both play on this screen. */
+  public viewerTeam = -1;
   /** Guest only: delay hit visuals so they land with the bullet, which is drawn ~100 ms in the past. */
   public hitDelayMs = 0;
 
@@ -159,8 +161,7 @@ export class Fx {
     for (const b of this.brecs) b.ref = null;
     for (const p of this.precs) p.ref = null;
     for (const m of this.mrecs) m.ref = null;
-    this.flash[0] = this.flash[1] = this.kick[0] = this.kick[1] = 0;
-    this.pwEnd[0] = this.pwEnd[1] = 0;
+    for (let i = 0; i < 4; i++) this.flash[i] = this.kick[i] = this.pwEnd[i] = 0;
     this.shake = this.screenFlash = this.lowHp = 0;
     this.hitStopUntil = 0;
     this.lastCount = -1;
@@ -320,12 +321,13 @@ export class Fx {
     }
   }
 
-  private bulletGone(r: BRec, tanks: [Tank, Tank]): void {
+  private bulletGone(r: BRec, tanks: Tank[]): void {
     const x = r.lx, y = r.ly;
     const big = r.type === 'CHARGE';
     let near = -1;
-    for (let i = 0; i < 2; i++) {
-      if (i === r.owner - 1) continue;
+    const own = tanks[r.owner - 1];
+    for (let i = 0; i < tanks.length; i++) {
+      if (i === r.owner - 1 || (own && tanks[i].team === own.team)) continue;
       const t = tanks[i];
       if (Math.abs(t.pos.x - x) < 30 && Math.abs(t.pos.y - y) < 30 && (!t.dead || this.prevDead[i] === false)) { near = i; break; }
     }
@@ -352,12 +354,12 @@ export class Fx {
 
   // ---- per-frame diff -----------------------------------------------------------------------
 
-  observe(tanks: [Tank, Tank], bullets: Bullet[], powerups: PowerUp[], mines: Mine[], crates: Wall[]): void {
+  observe(tanks: Tank[], bullets: Bullet[], powerups: PowerUp[], mines: Mine[], crates: Wall[]): void {
     const dt = this.dt;
     const st = ++this.stamp;
 
     if (!this.primed) {
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < tanks.length; i++) {
         this.prevHp[i] = tanks[i].health;
         this.prevDead[i] = tanks[i].dead;
         this.prevDash[i] = tanks[i].dashCd;
@@ -404,7 +406,7 @@ export class Fx {
     }
 
     // tanks
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < tanks.length; i++) {
       const t = tanks[i];
       if (t.dead && !this.prevDead[i]) {
         this.explosion(t.pos.x, t.pos.y, t.color, true);
@@ -429,7 +431,7 @@ export class Fx {
       this.prevDash[i] = t.dashCd;
       // charge hum follows the charge fraction; speed streaks trail a boosted tank
       const frac = t.isCharging && !t.dead ? Math.min(1, t.chargeLevel / t.chargeThreshold) : 0;
-      sfx.chargeLevel(i as 0 | 1, frac, this.viewer < 0 || this.viewer === i);
+      sfx.chargeLevel(i, frac, this.viewer < 0 || this.viewer === i);
       if (!t.dead && t.speedTimer > 0 && Math.random() < 0.5) {
         this.emit(K_SPARK, t.pos.x - Math.cos(t.angle) * 14 + (Math.random() - 0.5) * 10, t.pos.y - Math.sin(t.angle) * 14 + (Math.random() - 0.5) * 10, -Math.cos(t.angle) * 2, -Math.sin(t.angle) * 2, 0.3, 1.4, '#b6ff00');
       }
@@ -466,7 +468,7 @@ export class Fx {
     for (const r of this.precs) {
       if (!r.ref || r.stamp === st) continue;
       r.ref = null;
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < tanks.length; i++) {
         const t = tanks[i];
         if (!t.dead && Math.hypot(t.pos.x - r.x, t.pos.y - r.y) < 52) { this.pickup(i, t, r.type); break; }
       }
@@ -525,7 +527,7 @@ export class Fx {
 
     // low health: pulse + vignette on the viewer's tank (both tanks in hot-seat)
     let low = 0;
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < tanks.length; i++) {
       if (this.viewer >= 0 && this.viewer !== i) continue;
       const f = tanks[i].dead ? 0 : 1 - tanks[i].health / (tanks[i].maxHealth * 0.3);
       if (f > low) low = f;
@@ -534,7 +536,7 @@ export class Fx {
     if (this.lowHp > 0 && !this.beat) sfx.heartbeat();
   }
 
-  private fired(r: BRec, tanks: [Tank, Tank]): void {
+  private fired(r: BRec, tanks: Tank[]): void {
     const o = r.owner - 1;
     const t = tanks[o];
     if (!t) return;
@@ -567,7 +569,7 @@ export class Fx {
 
   // ---- update (once per drawn frame) ---------------------------------------------------------
 
-  update(tanks: [Tank, Tank]): void {
+  update(tanks: Tank[]): void {
     const dt = this.dt;
     this.clock += dt;
     if (dt === 0) return;
@@ -621,10 +623,10 @@ export class Fx {
   }
 
   /** The match ended: start the banner/beat. `viewerLost` drives desaturation. */
-  roundEnd(winner: 1 | 2, s1: number, s2: number): void {
-    const lost = this.viewer >= 0 && this.viewer !== winner - 1;
-    this.beat = { until: this.clock + END_BEAT_MS / 1000, winner, s1, s2, lost, t: 0 };
-    if (this.viewer < 0 || !lost) sfx.win();
+  roundEnd(winner: 1 | 2, s1: number, s2: number, label = `P${winner}`): void {
+    const lost = this.viewerTeam >= 0 && this.viewerTeam !== winner - 1;
+    this.beat = { until: this.clock + END_BEAT_MS / 1000, winner, s1, s2, lost, t: 0, label };
+    if (this.viewerTeam < 0 || !lost) sfx.win();
     else sfx.lose();
   }
 
@@ -923,7 +925,7 @@ export class Fx {
       ctx.lineWidth = 5 * scale;
       ctx.strokeStyle = 'rgba(0,0,0,0.8)';
       ctx.fillStyle = color;
-      const msg = `P${b.winner} +1`;
+      const msg = `${b.label} +1`;
       ctx.strokeText(msg, cx, cy - 20 * scale);
       ctx.fillText(msg, cx, cy - 20 * scale);
       ctx.font = `700 ${Math.round(34 * scale)}px Orbitron, sans-serif`;

@@ -191,20 +191,22 @@ function GameContent() {
         const sc = g.getScores();
         endGame(winner, sc);
         if (config.turso && mode !== 'local') {
-          const me = mode === 'lan' && !isOnlineHost ? 2 : 1; // the guest's own tank is P2
+          const me = mode === 'lan' ? g.getMyTeam() : 1; // your team (a 1v1 guest is team 2)
           void reportGame(winner === me, me === 1 ? sc.p1 : sc.p2); // kills = rounds you won
         }
         return;
       }
       const h = g.getHud();
       const guest = mode === 'lan' && !isOnlineHost; // the guest's own tank is P2
-      const mines = guest ? h.p2Mines : h.p1Mines;
-      const dashReady = guest ? h.p2Dash : h.p1Dash;
+      const own = h.t4[netRef.current?.getSlot() ?? 0]; // 2v2: your tank's own numbers
+      const mines = own ? own.mines : guest ? h.p2Mines : h.p1Mines;
+      const dashReady = own ? own.dash : guest ? h.p2Dash : h.p1Dash;
+      const [r1, r2, c1, c2] = own ? [own.reloading, own.reloading, own.charge, own.charge] : [h.p1Reloading, h.p2Reloading, h.p1Charge, h.p2Charge];
       setFire((prev) =>
-        prev.p1Reloading === h.p1Reloading && prev.p2Reloading === h.p2Reloading &&
-        prev.p1Charge === h.p1Charge && prev.p2Charge === h.p2Charge && prev.mines === mines && prev.dashReady === dashReady
+        prev.p1Reloading === r1 && prev.p2Reloading === r2 &&
+        prev.p1Charge === c1 && prev.p2Charge === c2 && prev.mines === mines && prev.dashReady === dashReady
           ? prev
-          : { p1Reloading: h.p1Reloading, p2Reloading: h.p2Reloading, p1Charge: h.p1Charge, p2Charge: h.p2Charge, mines, dashReady }
+          : { p1Reloading: r1, p2Reloading: r2, p1Charge: c1, p2Charge: c2, mines, dashReady }
       );
     }, 100);
     return () => clearInterval(id);
@@ -273,7 +275,7 @@ function GameContent() {
         gameRef.current = new Game(
           canvasRef.current,
           mode,
-          { ...gameSettings, ...(cfg.settings as Partial<GameSettings>), swapSides: cfg.swap },
+          { ...gameSettings, ...(cfg.settings as Partial<GameSettings>), swapSides: cfg.swap, nicks: cfg.nicks },
           net,
           cfg.seed
         );
@@ -493,7 +495,7 @@ function GameContent() {
         setPeerStatus(status);
         applyPause();
       },
-      onConnectionLost: () => leaveOnline('Opponent disconnected.'),
+      onConnectionLost: (reason) => leaveOnline(reason ?? (!isHost ? 'The host left, so the match is over.' : (net.getMatchConfig()?.teamSize ?? 1) === 2 ? 'Everyone else left the match.' : 'Opponent disconnected.')),
     });
     resetPause();
     setIsOnlineHost(isHost);
@@ -525,10 +527,10 @@ function GameContent() {
 
   const cfg = netRef.current?.getMatchConfig();
   const names = {
-    p1: mode === 'lan' ? (isOnlineHost ? nick || 'YOU' : cfg?.hostNick || 'OPPONENT') : nick || (mode === 'ai' ? 'YOU' : 'PLAYER 1'),
+    p1: mode === 'lan' ? (isOnlineHost ? nick || 'YOU' : cfg?.nicks[0] || 'OPPONENT') : nick || (mode === 'ai' ? 'YOU' : 'PLAYER 1'),
     p2: mode === 'ai'
       ? `CPU (${aiDifficulty === 'expert' ? 'X' : aiDifficulty.charAt(0).toUpperCase()})`
-      : mode === 'lan' ? (isOnlineHost ? cfg?.guestNick || 'OPPONENT' : nick || 'YOU') : 'PLAYER 2',
+      : mode === 'lan' ? (isOnlineHost ? cfg?.nicks[1] || 'OPPONENT' : nick || 'YOU') : 'PLAYER 2',
   };
 
   // Main Menu Screen
@@ -584,8 +586,9 @@ function GameContent() {
 
   // Game Over Screen
   if (currentScreen === 'gameover') {
-    const myId = isOnlineHost ? 1 : 2;
-    const { p1: n1, p2: n2 } = names;
+    const myId = netRef.current?.getMyTeam() ?? 1; // team 1 = A (cyan), 2 = B (orange)
+    const two = cfg?.teamSize === 2;
+    const { p1: n1, p2: n2 } = two ? { p1: 'TEAM CYAN', p2: 'TEAM ORANGE' } : names;
     const winnerName = mode === 'lan'
       ? (lastWinner === myId ? 'YOU WIN' : 'YOU LOSE')
       : mode === 'ai'
@@ -633,11 +636,11 @@ function GameContent() {
 
           {mode === 'lan' && (rematchWaiting || peerWantsRematch) && (
             <p role="status" className="text-gray-300 mb-4 max-w-xs mx-auto">
-              {rematchWaiting ? 'Waiting for opponent — both must accept' : 'Opponent wants a rematch. Press Rematch to accept.'}
+              {rematchWaiting ? 'Waiting for the others — everyone must accept' : 'A player wants a rematch. Press Rematch to accept.'}
             </p>
           )}
           {mode === 'lan' && !rematchWaiting && !peerWantsRematch && (
-            <p className="text-gray-500 text-sm mb-4">Rematch swaps sides. Both players must accept.</p>
+            <p className="text-gray-500 text-sm mb-4">Rematch swaps sides. Everyone must accept.</p>
           )}
 
           <div className="flex gap-4 justify-center flex-wrap">
@@ -673,7 +676,7 @@ function GameContent() {
         >
           <div className="w-10 h-10 border-4 border-gray-700 border-t-[#00ffff] rounded-full animate-spin mb-4" />
           <div className="text-2xl font-bold text-white uppercase tracking-wider">
-            {peerStatus === 'reconnecting' ? 'Opponent reconnecting...' : 'Opponent switched away...'}
+            {peerStatus === 'reconnecting' ? 'Player reconnecting...' : 'Player switched away...'}
           </div>
           <div className="text-gray-400 mt-2 text-sm">
             {peerStatus === 'reconnecting' ? 'The match is paused. They have a few seconds to come back.' : 'The match is paused until they return.'}
@@ -705,7 +708,7 @@ function GameContent() {
       {confirmLeave && (
         <div role="alertdialog" aria-label="Leave match" className="absolute inset-0 z-[70] flex flex-col items-center justify-center bg-black/80 text-center p-6">
           <h2 className="text-2xl font-bold text-white uppercase tracking-wider mb-2">Leave the match?</h2>
-          <p className="text-gray-400 text-sm mb-6">{mode === 'lan' ? 'Your opponent will be disconnected.' : 'Your progress in this match will be lost.'}</p>
+          <p className="text-gray-400 text-sm mb-6">{mode === 'lan' ? (cfg?.teamSize === 2 ? (isOnlineHost ? 'The match ends for everyone.' : 'The others play on without you.') : 'Your opponent will be disconnected.') : 'Your progress in this match will be lost.'}</p>
           <div className="flex gap-3">
             <button autoFocus onClick={cancelLeave} className="px-6 py-3 font-bold border-2 border-[#00ffff] text-white rounded-full hover:bg-[#00ffff] hover:text-black transition-all uppercase">Keep playing</button>
             <button onClick={handleLeave} className="px-6 py-3 font-bold border-2 border-red-500 text-red-300 rounded-full hover:bg-red-500 hover:text-white transition-all uppercase">Leave</button>
@@ -718,6 +721,7 @@ function GameContent() {
         mode={mode}
         p1Name={names.p1}
         p2Name={names.p2}
+        mySlot={netRef.current?.getSlot() ?? 0}
         isMobile={isMobile}
         canPause={mode !== 'lan'}
         onPause={() => togglePauseRef.current()}

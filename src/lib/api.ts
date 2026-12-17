@@ -13,14 +13,17 @@ export async function listRooms(): Promise<PublicRoom[] | null> {
   return r?.ok ? ((await r.json()) as { rooms: PublicRoom[] }).rooms : null;
 }
 
-export const heartbeatRoom = (code: string, map: string, reset: boolean) =>
-  send('/api/rooms', 'POST', { code, host_name: getNickname() || 'Player', players: 1, max_players: 2, mode: '1v1', map, reset });
+export type RoomMode = '1v1' | '2v2';
+
+/** `players` = seats really filled (host included); `reset` makes the server trust it over its claim counter. */
+export const heartbeatRoom = (code: string, map: string, reset: boolean, mode: RoomMode = '1v1', players = 1) =>
+  send('/api/rooms', 'POST', { code, host_name: getNickname() || 'Player', players, max_players: mode === '2v2' ? 4 : 2, mode, map, reset });
 
 export const deleteRoom = (code: string) => send(`/api/rooms/${code}`, 'DELETE', undefined, true);
 
 /** Claim a seat in an open room. Resolves to its code, or null when there is none (or no backend). */
-export async function quickMatch(own?: string): Promise<string | null> {
-  const r = await send('/api/quickmatch', 'POST', { mode: '1v1', ...(own ? { own } : {}) });
+export async function quickMatch(own?: string, mode: RoomMode = '1v1'): Promise<string | null> {
+  const r = await send('/api/quickmatch', 'POST', { mode, ...(own ? { own } : {}) });
   return r?.ok ? ((await r.json()) as { code: string | null }).code : null;
 }
 

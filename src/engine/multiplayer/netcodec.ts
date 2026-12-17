@@ -9,6 +9,8 @@ export interface NetTank {
   bounce: boolean; cloak: boolean; protect: boolean; // Bounce+ active, cloaked, spawn-protected
   mines: number; // mines carried, 0..3
   dash: number; // dash cooldown counter in frames (0 = ready)
+  slot: number; // 0 = host, 1..3 = guests; also the tank's index in the snapshot
+  team: number; // 0 = A (cyan family), 1 = B (orange family)
 }
 // type: 0 NORMAL, 1 CHARGE, 2 SHOTGUN, 3 LASER
 export interface NetBullet { id: number; x: number; y: number; vx: number; vy: number; owner: number; type: number }
@@ -17,14 +19,15 @@ export interface NetMine { id: number; x: number; y: number; owner: number; arme
 export interface NetCrate { index: number; hp: number }
 export interface NetSnapshot {
   tick: number; ack: number; score1: number; score2: number; timeLeft: number;
-  tanks: [NetTank, NetTank]; bullets: NetBullet[]; powerups: NetPowerUp[]; mines: NetMine[]; crates: NetCrate[];
+  tanks: NetTank[]; bullets: NetBullet[]; powerups: NetPowerUp[]; mines: NetMine[]; crates: NetCrate[];
 }
 
 export const MSG_SNAPSHOT = 1;
 export const MSG_INPUT = 2;
 // Bump on ANY wire-format or gameplay-protocol change. Byte 1 of every binary message, and
 // `ver` in ctrl ready/start, so an old tab against a new deploy gets "Reload to update".
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
+export const MAX_TANKS = 4; // 1v1 = 2, 2v2 = 4
 
 // Hard caps keep the worst-case snapshot well inside the scratch buffer (~11 KB) and bound decode loops.
 export const MAX_BULLETS = 256;
@@ -63,7 +66,10 @@ export function encodeSnapshot(s: NetSnapshot): ArrayBuffer {
   w.setUint8(o, s.score1); o += 1;
   w.setUint8(o, s.score2); o += 1;
   w.setFloat32(o, num(s.timeLeft), LE); o += 4;
-  for (const t of s.tanks) {
+  const tanks = s.tanks.length > MAX_TANKS ? s.tanks.slice(0, MAX_TANKS) : s.tanks;
+  w.setUint8(o, tanks.length); o += 1;
+  for (const t of tanks) {
+    w.setUint8(o, (t.slot & 3) | ((t.team & 1) << 2)); o += 1;
     w.setFloat32(o, num(t.x), LE); o += 4;
     w.setFloat32(o, num(t.y), LE); o += 4;
     w.setFloat32(o, num(t.rot), LE); o += 4;
@@ -84,7 +90,7 @@ export function encodeSnapshot(s: NetSnapshot): ArrayBuffer {
     w.setFloat32(o, b.y, LE); o += 4;
     w.setFloat32(o, b.vx, LE); o += 4;
     w.setFloat32(o, b.vy, LE); o += 4;
-    w.setUint8(o, (b.owner & 1) | ((b.type & 3) << 1)); o += 1;
+    w.setUint8(o, (b.owner & 3) | ((b.type & 3) << 2)); o += 1;
   }
   const powerups = s.powerups.length > MAX_POWERUPS ? s.powerups.slice(0, MAX_POWERUPS) : s.powerups;
   w.setUint8(o, powerups.length); o += 1;
@@ -100,7 +106,7 @@ export function encodeSnapshot(s: NetSnapshot): ArrayBuffer {
     w.setUint16(o, m.id & 0xffff, LE); o += 2;
     w.setUint16(o, clamp(Math.round(m.x), 0, 0xffff), LE); o += 2;
     w.setUint16(o, clamp(Math.round(m.y), 0, 0xffff), LE); o += 2;
-    w.setUint8(o, (m.owner & 1) | (+m.armed << 1)); o += 1;
+    w.setUint8(o, (m.owner & 3) | (+m.armed << 2)); o += 1;
   }
   const crates = s.crates.length > MAX_CRATES ? s.crates.slice(0, MAX_CRATES) : s.crates;
   w.setUint16(o, crates.length, LE); o += 2;
@@ -109,6 +115,13 @@ export function encodeSnapshot(s: NetSnapshot): ArrayBuffer {
     w.setInt16(o, Math.round(c.hp), LE); o += 2;
   }
   return scratch.slice(0, o);
+}
+
+/** A copy of an encoded snapshot with a different input ack (each guest acks its own input stream). */
+export function withAck(buf: ArrayBuffer, ack: number): ArrayBuffer {
+  const c = buf.slice(0);
+  new DataView(c).setUint16(6, ack & 0xffff, LE);
+  return c;
 }
 
 /** Throws on a wrong version, wrong message type, bad counts, NaN/Infinity, or a length mismatch. */
@@ -121,7 +134,10 @@ export function decodeSnapshot(buf: ArrayBuffer): NetSnapshot {
   const score1 = r.getUint8(o); o += 1;
   const score2 = r.getUint8(o); o += 1;
   const timeLeft = r.getFloat32(o, LE); o += 4;
+  const nt = r.getUint8(o); o += 1;
+  if (nt < 1 || nt > MAX_TANKS) throw new Error('bad tank count');
   const readTank = (): NetTank => {
+    const meta = r.getUint8(o); o += 1;
     const x = r.getFloat32(o, LE); o += 4;
     const y = r.getFloat32(o, LE); o += 4;
     const rot = r.getFloat32(o, LE); o += 4;
@@ -136,10 +152,10 @@ export function decodeSnapshot(buf: ArrayBuffer): NetSnapshot {
     return {
       x, y, rot, vx, vy, health, ammo, charge,
       alive: !!(f & 1), shield: !!(f & 2), speed: !!(f & 4), reloading: !!(f & 8),
-      weapon: (f >> 4) & 3, bounce: !!(f & 64), cloak: !!(f & 128), protect: !!(f & 256), mines: (f >> 9) & 3, dash,
+      weapon: (f >> 4) & 3, bounce: !!(f & 64), cloak: !!(f & 128), protect: !!(f & 256), mines: (f >> 9) & 3, dash, slot: meta & 3, team: (meta >> 2) & 1,
     };
   };
-  const tanks: [NetTank, NetTank] = [readTank(), readTank()];
+  const tanks: NetTank[] = Array.from({ length: nt }, readTank);
   const nb = r.getUint16(o, LE); o += 2;
   if (nb > MAX_BULLETS) throw new Error('too many bullets');
   const bullets: NetBullet[] = new Array(nb);
@@ -151,7 +167,7 @@ export function decodeSnapshot(buf: ArrayBuffer): NetSnapshot {
     const vy = r.getFloat32(o, LE); o += 4;
     const owner = r.getUint8(o); o += 1;
     if (!finite(x, y, vx, vy)) throw new Error('bad bullet');
-    bullets[i] = { id, x, y, vx, vy, owner: owner & 1, type: (owner >> 1) & 3 };
+    bullets[i] = { id, x, y, vx, vy, owner: owner & 3, type: (owner >> 2) & 3 };
   }
   const np = r.getUint8(o); o += 1;
   if (np > MAX_POWERUPS) throw new Error('too many powerups');
@@ -172,7 +188,7 @@ export function decodeSnapshot(buf: ArrayBuffer): NetSnapshot {
     const x = r.getUint16(o, LE); o += 2;
     const y = r.getUint16(o, LE); o += 2;
     const f = r.getUint8(o); o += 1;
-    mines[i] = { id, x, y, owner: f & 1, armed: !!(f & 2) };
+    mines[i] = { id, x, y, owner: f & 3, armed: !!(f & 4) };
   }
   const nc = r.getUint16(o, LE); o += 2;
   if (nc > MAX_CRATES) throw new Error('too many crates');

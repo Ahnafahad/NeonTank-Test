@@ -33,6 +33,8 @@ export class Tank {
   public pos: Vector;
   public angle: number;
   public color: string;
+  public team = 0; // 0 / 1; in 2v2 two tanks share a team (set by Game)
+  public nick = ''; // drawn over the tank in 2v2
   public controls: TankControls;
   public width: number;
   public height: number;
@@ -120,7 +122,7 @@ export class Tank {
     walls: Wall[],
     crates: Wall[],
     hazards: Hazard[],
-    enemyTank: Tank,
+    enemyTank: Tank | readonly Tank[], // tank(s) this one can bump into
     ringRadius: number | null, // null while the sudden-death ring is not closing
     settings: { ammoSystem: boolean; charging: boolean; recoil: boolean },
     pads: Pad[] = []
@@ -215,7 +217,7 @@ export class Tank {
    * Rotation + wall/tank-collision movement for one tick. Shared by the host sim
    * and the guest's client-side prediction so both move identically.
    */
-  applyMovement(moveX: number, moveY: number, walls: Wall[], crates: Wall[], enemyTank: Tank, o: MoveOpts = {}): void {
+  applyMovement(moveX: number, moveY: number, walls: Wall[], crates: Wall[], enemyTank: Tank | readonly Tank[], o: MoveOpts = {}): void {
     // Dash: one counter. Trigger when ready; dashing for the first `frames` ticks of the cooldown.
     if (this.dashCd > 0) this.dashCd--;
     if (o.dash && this.dashCd === 0) this.dashCd = BALANCE.dash.cooldown;
@@ -270,12 +272,20 @@ export class Tank {
     }
 
     // Tank-vs-tank: only refuse moves that bring the tanks closer, so overlapping tanks can separate
-    if (!enemyTank.dead && nextPos.sub(enemyTank.pos).mag() < 35 && nextPos.sub(enemyTank.pos).mag() < this.pos.sub(enemyTank.pos).mag()) collided = true;
+    if (enemyTank instanceof Tank) {
+      if (this.bumps(enemyTank, nextPos)) collided = true;
+    } else {
+      for (let i = 0; i < enemyTank.length && !collided; i++) if (this.bumps(enemyTank[i], nextPos)) collided = true;
+    }
 
     if (!collided) {
       this.pos = nextPos;
       this.usePad(o.pads, velocity, walls, crates);
     }
+  }
+
+  private bumps(o: Tank, next: Vector): boolean {
+    return o !== this && !o.dead && next.sub(o.pos).mag() < 35 && next.sub(o.pos).mag() < this.pos.sub(o.pos).mag();
   }
 
   /** Teleport pads are stateless: exit lands just past the destination pad, outside its trigger radius. */

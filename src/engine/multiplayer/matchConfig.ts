@@ -10,7 +10,7 @@ const RULES: Record<string, Rule> = {
   suddenDeath: 'bool', bulletRicochet: 'bool', recoil: 'bool', friendlyFire: 'bool',
   unlimitedAmmo: 'bool', lowGravity: 'bool', timeLimitEnabled: 'bool', scoreLimitEnabled: 'bool',
   gameSpeed: [0.5, 2], maxBounces: [0, 5], startingHealth: [50, 200], powerupSpawnRate: [1, 20],
-  timeLimitSeconds: [30, 300], scoreLimitValue: [1, 10], bestOf: [1, 5],
+  timeLimitSeconds: [30, 300], scoreLimitValue: [1, 10], bestOf: [1, 5], teamSize: [1, 2],
   mapVariant: MAP_VARIANTS,
 };
 
@@ -36,23 +36,30 @@ export function sanitizeSettings(raw: unknown): Record<string, unknown> {
 export interface MatchConfig {
   seed: number;
   settings: Record<string, unknown>;
-  swap: boolean; // rematch: host and guest trade spawn sides
-  hostNick: string;
-  guestNick: string;
+  swap: boolean; // rematch: the two sides trade spawn sides
+  nicks: string[]; // by slot: 0 = host, 1..3 = guests ('' = unknown)
+  teamSize: 1 | 2; // 1 = 1v1, 2 = 2v2
+  slot: number; // this peer's slot (host = 0)
 }
 
 export function pickGameplay(all: object): Record<string, unknown> {
   return sanitizeSettings(all);
 }
 
+const teamSizeOf = (settings: Record<string, unknown>): 1 | 2 => (Math.round(Number(settings.teamSize)) === 2 ? 2 : 1);
+
 /** Validate a match config received over the network; null if the seed is unusable. */
-export function parseMatchConfig(seed: unknown, settings: unknown, extra: { swap?: unknown; hn?: unknown; gn?: unknown } = {}): MatchConfig | null {
+export function parseMatchConfig(seed: unknown, settings: unknown, extra: { swap?: unknown; nicks?: unknown; slot?: unknown } = {}): MatchConfig | null {
   if (typeof seed !== 'number' || !Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) return null;
-  return { seed, settings: sanitizeSettings(settings), swap: extra.swap === true, hostNick: sanitizeNick(extra.hn), guestNick: sanitizeNick(extra.gn) };
+  const clean = sanitizeSettings(settings);
+  const teamSize = teamSizeOf(clean);
+  const nicks = Array.isArray(extra.nicks) ? extra.nicks.slice(0, 4).map(sanitizeNick) : [];
+  const slot = typeof extra.slot === 'number' && Number.isInteger(extra.slot) ? Math.min(teamSize * 2 - 1, Math.max(1, extra.slot)) : 1;
+  return { seed, settings: clean, swap: extra.swap === true, nicks, teamSize, slot };
 }
 
-export function newMatchConfig(all: object, swap = false, hostNick = '', guestNick = ''): MatchConfig {
+export function newMatchConfig(all: object, swap = false, nicks: string[] = [], teamSize: 1 | 2 = 1): MatchConfig {
   const a = new Uint32Array(1);
   crypto.getRandomValues(a);
-  return { seed: a[0], settings: pickGameplay(all), swap, hostNick, guestNick };
+  return { seed: a[0], settings: { ...pickGameplay(all), teamSize }, swap, nicks, teamSize, slot: 0 };
 }

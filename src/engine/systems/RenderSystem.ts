@@ -11,7 +11,7 @@ import type { Fx } from '../fx/Fx';
 import { drawPad, type Pad, type SweepLaser } from '../entities/MapGadgets';
 
 export interface RenderableEntities {
-  tanks: [Tank, Tank];
+  tanks: Tank[];
   bullets: Bullet[];
   powerups: PowerUp[];
   walls: Wall[];
@@ -94,15 +94,31 @@ export class RenderSystem {
 
     // Draw Tanks
     if (fx) {
-      fx.drawTank(ctx, entities.tanks[0], 0);
-      fx.drawTank(ctx, entities.tanks[1], 1);
+      for (let i = 0; i < entities.tanks.length; i++) fx.drawTank(ctx, entities.tanks[i], i);
       fx.drawBullets(ctx);
       fx.drawOver(ctx);
     } else {
-      entities.tanks[0].draw(ctx);
-      entities.tanks[1].draw(ctx);
+      for (const t of entities.tanks) t.draw(ctx);
       for (const b of entities.bullets) b.draw(ctx);
       for (const p of entities.particles) p.draw(ctx);
+    }
+
+    // 2v2: nicknames over the tanks, in team colours
+    if (entities.tanks.length > 2) {
+      ctx.save();
+      ctx.font = '700 11px Orbitron, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+      for (const t of entities.tanks) {
+        if (t.dead || !t.nick || (t.cloakTimer > 0 && t.cloakAlpha < 0.3)) continue;
+        ctx.fillStyle = t.color;
+        ctx.strokeText(t.nick, t.pos.x, t.pos.y - 30);
+        ctx.fillText(t.nick, t.pos.x, t.pos.y - 30);
+      }
+      ctx.restore();
     }
 
     // Draw Sudden Death Walls

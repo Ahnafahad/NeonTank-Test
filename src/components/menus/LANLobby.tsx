@@ -13,6 +13,9 @@ import { track } from '@vercel/analytics';
 import { MapPicker } from '../MapPicker';
 import { listRooms, heartbeatRoom, deleteRoom, quickMatch, sendConnectionLog, type PublicRoom } from '../../lib/api';
 
+type Team = 1 | 2; // 1 = 1v1, 2 = 2v2
+const modeOf = (t: Team) => (t === 2 ? '2v2' : '1v1') as '1v1' | '2v2';
+
 interface LANLobbyProps {
   onBack: () => void;
   onGameStart: (isHost: boolean, serverId?: any, clientId?: any) => void;
@@ -105,6 +108,48 @@ const ConnectionLogPanel: React.FC<ConnectionLogPanelProps> = ({ expanded, onTog
   );
 };
 
+/** 2v2 waiting room: 4 seats, team Cyan (you + seat 1) against team Orange (seats 2, 3). */
+const Roster: React.FC<{ host: string; guests: string[] }> = ({ host, guests }) => {
+  const seat = (i: number) => (i === 0 ? host || 'You' : guests[i - 1] === undefined ? null : guests[i - 1] || 'Player');
+  const col = (title: string, color: string, ids: number[]) => (
+    <div className="flex-1 min-w-0 text-left">
+      <div className="text-xs font-bold uppercase tracking-wider mb-1" style={{ color }}>{title}</div>
+      {ids.map((i) => (
+        <div key={i} data-testid={`roster-${i}`} className={`px-2 py-1 mb-1 rounded border text-sm truncate ${seat(i) === null ? 'border-gray-700 text-gray-500' : 'text-white'}`} style={seat(i) === null ? undefined : { borderColor: color }}>
+          {seat(i) ?? 'Waiting...'}
+        </div>
+      ))}
+    </div>
+  );
+  return (
+    <div className="w-full">
+      <div className="text-center text-gray-300 mb-2" data-testid="roster-count">{guests.length + 1}/4 players</div>
+      <div className="flex gap-3">
+        {col('Team Cyan', '#00ffff', [0, 1])}
+        {col('Team Orange', '#ff8800', [2, 3])}
+      </div>
+    </div>
+  );
+};
+
+/** 1v1 / 2v2 picker. */
+const FormatToggle: React.FC<{ value: Team; onChange: (t: Team) => void }> = ({ value, onChange }) => (
+  <div className="flex gap-2" role="group" aria-label="Format">
+    {([1, 2] as Team[]).map((t) => (
+      <button
+        key={t}
+        type="button"
+        data-testid={`format-${modeOf(t)}`}
+        aria-pressed={value === t}
+        onClick={() => onChange(t)}
+        className={`px-5 py-2 text-sm font-bold border-2 rounded-full uppercase tracking-wider transition-all ${value === t ? 'border-[#00ffff] bg-[#00ffff] text-black' : 'border-gray-600 text-gray-300 hover:border-white'}`}
+      >
+        {modeOf(t)}
+      </button>
+    ))}
+  </div>
+);
+
 /** Invite link as QR code + Share + Copy. "Copied" is only ever shown after a copy actually succeeded. */
 const InviteShare: React.FC<{ link: string }> = ({ link }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -178,11 +223,16 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   const [nick, setNick] = useState('');
   useEffect(() => setNick(getNickname()), []);
   const [isPublic, setIsPublic] = useState(false);
+  const [teamSize, setTeamSize] = useState<Team>(1); // Host: 1v1 or 2v2
+  const [qTeam, setQTeam] = useState<Team | null>(null); // Quick Match: the chosen format (null = still choosing)
+  const qTeamRef = useRef<Team>(1);
+  qTeamRef.current = qTeam ?? 1;
   const [rooms, setRooms] = useState<PublicRoom[] | null>(null);
-  const [qBusy, setQBusy] = useState(quick === true); // Quick Match is still claiming / joining (not hosting yet)
+  const [qBusy, setQBusy] = useState(false); // Quick Match is still claiming / joining (not hosting yet)
   const [codeFocused, setCodeFocused] = useState(false);
   const [check, setCheck] = useState<{ text: string; ok: boolean } | 'running' | null>(null);
   const { state, startHosting, joinGame, disconnect, getServer, getClient, readyUp, releaseConnection } = useLANMultiplayer();
+  const guests = state.roster.length; // host: seats filled besides your own
   const hasCalledReadyRef = useRef(false);
   const startedRef = useRef(false);
   const codeInputRef = useRef<HTMLInputElement>(null);
@@ -206,11 +256,12 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   // Public rooms: while a public (or Quick Match) host waits, heartbeat every 10 s; leaving, a guest arriving or closing the tab removes it
   const wantPublic = cfg.turso && (isPublic || mode === 'quick');
   useEffect(() => {
-    if (!wantPublic || state.role !== 'host' || state.status !== 'connected' || !state.roomCode || state.guestId) return;
+    if (!wantPublic || state.role !== 'host' || state.status !== 'connected' || !state.roomCode || guests >= state.maxGuests) return;
     const code = state.roomCode;
+    const fmt = modeOf(state.maxGuests === 3 ? 2 : 1);
     const map = String(useSettingsStore.getState().mapVariant ?? '').replace(/[^\w -]/g, '').slice(0, 24);
     let n = 0;
-    const beat = () => void heartbeatRoom(code, map, n++ % 3 === 2); // every 3rd beat also corrects a seat claimed by someone who never arrived
+    const beat = () => void heartbeatRoom(code, map, n++ % 3 === 2, fmt, 1 + guests); // every 3rd beat also corrects a seat claimed by someone who never arrived
     beat();
     const id = window.setInterval(beat, 10_000);
     const bye = () => void deleteRoom(code);
@@ -220,7 +271,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
       window.removeEventListener('pagehide', bye);
       bye();
     };
-  }, [wantPublic, state.role, state.status, state.roomCode, state.guestId]);
+  }, [wantPublic, state.role, state.status, state.roomCode, guests, state.maxGuests]);
 
   // Public Rooms list: polled every 3 s, only while that screen is open and the tab is visible
   useEffect(() => {
@@ -242,7 +293,8 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
     const run = ++quickRun.current;
     setQBusy(true);
     resetLocal();
-    const code = claimed ?? (fails < 2 ? await quickMatch() : null);
+    const team = qTeamRef.current;
+    const code = claimed ?? (fails < 2 ? await quickMatch(undefined, modeOf(team)) : null);
     if (quickRun.current !== run) return;
     if (code) {
       try {
@@ -254,28 +306,28 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
       return;
     }
     try {
-      await startHosting();
+      await startHosting(team);
     } catch { /* surfaced through state.status === 'error' */ }
     if (quickRun.current === run) setQBusy(false);
   };
   useEffect(() => {
-    if (!quick || validInitial) return;
+    if (!quick || validInitial || !qTeam) return;
     const t = window.setTimeout(() => void runQuick(), 0); // deferred so StrictMode's double mount starts it once
     return () => { clearTimeout(t); quickRun.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [qTeam]);
   // While waiting as host, keep looking: an OLDER open room wins (two waiting hosts never claim each other)
   useEffect(() => {
-    if (mode !== 'quick' || qBusy || state.role !== 'host' || state.status !== 'connected' || state.guestId || !state.roomCode) return;
+    if (mode !== 'quick' || qBusy || state.role !== 'host' || state.status !== 'connected' || guests > 0 || !state.roomCode) return;
     const own = state.roomCode;
     let live = true;
     const id = window.setInterval(async () => {
-      const code = await quickMatch(own);
+      const code = await quickMatch(own, modeOf(qTeamRef.current));
       if (live && code) { live = false; clearInterval(id); void runQuick(0, code); }
     }, 3000);
     return () => { live = false; clearInterval(id); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, qBusy, state.role, state.status, state.guestId, state.roomCode]);
+  }, [mode, qBusy, state.role, state.status, guests, state.roomCode]);
 
   // Guest tells the host it is ready; the host answers with seed + settings
   useEffect(() => {
@@ -295,12 +347,10 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
     }
   }, [state.isReady, state.status, countdown]);
 
-  // Opponent left during the countdown: back to waiting
+  // Someone left (or the host called it off) during the countdown: back to waiting
   useEffect(() => {
-    if (state.role === 'host' && state.status === 'connected' && !state.guestId && countdown !== null) {
-      setCountdown(null);
-    }
-  }, [state.role, state.status, state.guestId, countdown]);
+    if (state.status === 'connected' && !state.isReady && countdown !== null) setCountdown(null);
+  }, [state.status, state.isReady, countdown]);
 
   // Countdown timer
   useEffect(() => {
@@ -328,7 +378,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
     resetLocal();
     setMode('host');
     try {
-      await startHosting();
+      await startHosting(teamSize);
     } catch {
       // surfaced through state.status === 'error'
     }
@@ -396,6 +446,11 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
           Play a friend anywhere. Direct connection, no account needed.
         </p>
         {nick && <p className="text-cyan-300 text-sm -mt-8 mb-8" data-testid="lobby-nick">Playing as {nick}</p>}
+
+        <div className="mb-6 flex flex-col items-center gap-1">
+          <FormatToggle value={teamSize} onChange={setTeamSize} />
+          <div className="text-xs text-gray-500">{teamSize === 2 ? 'Host a 2v2: 4 players, two teams of two' : 'Host a 1v1'}</div>
+        </div>
 
         <div className="flex flex-col md:flex-row gap-6 mb-12 w-full max-w-4xl px-4">
           <button
@@ -475,13 +530,17 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
 
             <div className="flex flex-col items-center">
               <div className="w-8 h-8 border-4 border-gray-700 border-t-blue-500 rounded-full animate-spin mb-2"></div>
-              <div className="text-gray-400">
-                {state.guestId ? 'Opponent connected, getting ready...' : 'Waiting for opponent...'}
-              </div>
-              {state.guestId && state.latency > 0 && <div className="text-green-500 text-sm mt-2">Ping: {state.latency}ms</div>}
+              {state.maxGuests === 3 ? (
+                <Roster host={nick} guests={state.roster} />
+              ) : (
+                <div className="text-gray-400">
+                  {guests ? 'Opponent connected, getting ready...' : 'Waiting for opponent...'}
+                </div>
+              )}
+              {guests > 0 && state.latency > 0 && <div className="text-green-500 text-sm mt-2">Ping: {state.latency}ms</div>}
               {state.error && <div role="alert" className="mt-3 text-red-300 text-sm text-center">{state.error}</div>}
-              {!state.guestId && <MapPicker className="mt-3" />}
-              {cfg.turso && !state.guestId && (
+              {guests === 0 && <MapPicker className="mt-3" />}
+              {cfg.turso && guests < state.maxGuests && (
                 <label className="mt-3 flex items-center gap-2 text-sm text-gray-300 cursor-pointer">
                   <input type="checkbox" data-testid="public-room" checked={isPublic} onChange={(e) => setIsPublic(e.target.checked)} className="w-4 h-4 accent-cyan-400" />
                   Public room (listed for anyone)
@@ -558,13 +617,26 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
     return (
       <div ref={root} className="min-h-dvh bg-[#050505] flex flex-col items-center justify-center p-4 py-8">
         <h1 className="text-3xl md:text-4xl font-bold text-white uppercase tracking-wider mb-8">QUICK MATCH</h1>
+        {!qTeam && !validInitial && (
+          <div className={CARD} data-testid="quick-format">
+            <div className="text-gray-300 text-lg mb-4">Pick a format</div>
+            <div className="flex gap-3">
+              {([1, 2] as Team[]).map((t) => (
+                <button key={t} data-testid={`quick-${modeOf(t)}`} onClick={() => setQTeam(t)}
+                  className="px-6 py-3 text-lg font-bold border-2 border-[#00ffff] text-white rounded-full hover:bg-[#00ffff] hover:text-black transition-all uppercase tracking-wider">
+                  {modeOf(t)}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         {(qBusy || waiting || state.status === 'connecting' || (state.status === 'connected' && countdown === null)) && !failed && (
           <div className={CARD} data-testid="quick-status">
             <div className="w-12 h-12 border-4 border-gray-700 border-t-[#00ffff] rounded-full animate-spin mb-6"></div>
             <div className="text-gray-300 text-lg text-center">
-              {waiting ? 'Looking for an opponent…' : state.role === 'guest' && state.status === 'connected' ? 'Opponent found, getting ready…' : 'Finding a match…'}
+              {waiting ? (state.maxGuests === 3 ? 'Looking for players…' : 'Looking for an opponent…') : state.role === 'guest' && state.status === 'connected' ? 'Opponent found, getting ready…' : 'Finding a match…'}
             </div>
-            {waiting && state.guestId && <div className="text-green-500 text-sm mt-2">Opponent connected</div>}
+            {waiting && guests > 0 && <div className="text-green-500 text-sm mt-2">{state.maxGuests === 3 ? `${guests + 1}/4 players` : 'Opponent connected'}</div>}
           </div>
         )}
         {countdown !== null && (

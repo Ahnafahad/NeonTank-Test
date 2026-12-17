@@ -1,7 +1,7 @@
 import Peer, { DataConnection } from 'peerjs';
 import { readLagConfig, withLag } from '@/engine/multiplayer/lagSim';
 import { newMatchConfig, type MatchConfig } from '@/engine/multiplayer/matchConfig';
-import { PROTOCOL_VERSION } from '@/engine/multiplayer/netcodec';
+import { PROTOCOL_VERSION, withAck } from '@/engine/multiplayer/netcodec';
 import { getNickname, sanitizeNick } from '@/lib/identity';
 import { clearNetlog, netlog, setRoute } from './netlog';
 import { newRoomCode } from './roomCode';
@@ -11,22 +11,26 @@ import { newRoomCode } from './roomCode';
 // Messages on the reliable, ordered JSON 'ctrl' channel. Game data (snapshots/inputs)
 // travels as raw binary on the separate unreliable 'fast' channel (same RTCPeerConnection).
 export type CtrlMsg =
-  | { t: 'start'; seed: number; settings: Record<string, unknown>; ver: number; swap?: boolean; hn?: string; gn?: string }
-  | { t: 'ready'; ver: number; resume?: boolean; nick?: string }
+  | { t: 'start'; seed: number; settings: Record<string, unknown>; ver: number; swap?: boolean; nicks?: string[]; slot?: number }
+  | { t: 'ready'; ver: number; resume?: boolean; nick?: string; slot?: number } // slot: which seat a reconnecting guest held
   | { t: 'resume' }
   | { t: 'badver'; ver: number }
-  | { t: 'away'; away: boolean }
+  | { t: 'full' } // host -> would-be guest: no seat left
+  | { t: 'abort' } // host -> guests: the countdown is off (someone left before the match began)
+  | { t: 'away'; away: boolean; rc?: boolean; slot?: number } // rc: because a peer is reconnecting; slot is stamped by the host on receipt
+  | { t: 'gone'; slot: number } // host -> guests: this guest left for good, its tank is out
   | { t: 'ping'; ts: number }
   | { t: 'pong'; ts: number }
-  | { t: 'gameover'; winner: 1 | 2; scores: { p1: number; p2: number }; over?: boolean } // a round ended; over = the series is decided
+  | { t: 'gameover'; winner: 1 | 2;  // winner = team (1 = A, 2 = B)
+    scores: { p1: number; p2: number }; over?: boolean } // a round ended; over = the series is decided
   | { t: 'round'; t0: number } // host: next round of the series starts now (t0 = host sim clock, ms)
-  | { t: 'rematch' };
+  | { t: 'rematch'; slot?: number };
 
 // Namespace on the shared public PeerJS cloud so a room code can't clash with other apps.
 export const PEER_PREFIX = 'neontank-';
 
-export const RELOAD_MSG = 'Your opponent is on a different version of the game. Reload the page to update, then try again.';
-export const GRACE_MS = 5000; // how long a dropped guest has to come back before the match ends
+export const RELOAD_MSG = 'The other players are on a different version of the game. Reload the page to update, then try again.';
+export const GRACE_MS = 5000; // how long a dropped guest has to come back before it is out of the match
 
 const STUN: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -246,26 +250,20 @@ export function attachRtcLogging(conn: DataConnection, role: 'host' | 'guest'): 
 
 // ---- Host ------------------------------------------------------------------------------
 
-export class LocalMultiplayerServer {
-  private peer: Peer | null = null;
-  private ctrl: DataConnection | null = null;
-  private fast: RTCDataChannel | null = null;
-  private roomCode = newRoomCode();
-  private joined = false;
-  private guestReady = false;
-  private guestNick = '';
-  private matches = 0;
-  private inMatch = false; // a match is live: a dropped guest gets GRACE_MS to come back
-  private inGrace = false;
-  private peerAway = false;
-  private guestId: string | null = null;
-  private pingTimer: ReturnType<typeof setInterval> | null = null;
-  private joinTimer: ReturnType<typeof setTimeout> | null = null;
-  private graceTimer: ReturnType<typeof setTimeout> | null = null;
-  private sigTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastRx = 0;
-  private rtt = 0;
-  private sendFastLagged = withLag((b) => {
+/** One guest connection. `slot` 0 = not seated yet (a returning guest is seated by its `ready` resume). */
+class Link {
+  slot = 0;
+  ctrl: DataConnection;
+  fast: RTCDataChannel | null = null;
+  joined = false;
+  ready = false;
+  away = false;
+  nick = '';
+  rtt = 0;
+  lastRx = 0;
+  pingTimer: ReturnType<typeof setInterval> | null = null;
+  joinTimer: ReturnType<typeof setTimeout> | null = null;
+  sendFast = withLag((b) => {
     const f = this.fast;
     if (f?.readyState === 'open' && f.bufferedAmount < 65536) {
       try {
@@ -275,24 +273,44 @@ export class LocalMultiplayerServer {
       }
     }
   }, readLagConfig());
+  constructor(ctrl: DataConnection) {
+    this.ctrl = ctrl;
+  }
+}
+
+export interface RosterEntry { slot: number; nick: string; ready: boolean }
+
+export class LocalMultiplayerServer {
+  private peer: Peer | null = null;
+  private roomCode = newRoomCode();
+  private links = new Set<Link>(); // live connections (seated or not)
+  private seats: (Link | null)[] = [null, null, null, null]; // by slot; [0] is the host and stays empty
+  private graces = new Map<number, ReturnType<typeof setTimeout>>(); // slot -> GRACE_MS timer
+  private maxGuests = 1;
+  private matches = 0;
+  private inMatch = false; // a match is live: a dropped guest gets GRACE_MS to come back
+  private sigTimer: ReturnType<typeof setTimeout> | null = null;
 
   matchConfig: MatchConfig | null = null;
 
-  private onJoin?: (guestId: string) => void;
-  private onLeave?: (guestId: string) => void;
-  private onReady?: () => void;
-  private onFast?: (buf: ArrayBuffer) => void;
+  private onJoin?: (slot: number) => void;
+  private onLeave?: (slot: number) => void;
+  private onReady?: (slot: number) => void;
+  private onFast?: (slot: number, buf: ArrayBuffer) => void;
   private onCtrlMsg?: (msg: CtrlMsg) => void;
-  private onLost?: () => void;
-  private onResumed?: () => void;
+  private onLost?: (slot: number) => void;
+  private onResumed?: (slot: number) => void;
   private onSignal?: (message: string) => void;
   private onBadVersion?: () => void;
+  private onRosterChange?: () => void;
 
   getRoomCode(): string {
     return this.roomCode;
   }
 
-  async startHosting(): Promise<void> {
+  /** `teamSize` 1 = a 1v1 room (1 guest), 2 = a 2v2 room (3 guests). */
+  async startHosting(teamSize: 1 | 2 = 1): Promise<void> {
+    this.maxGuests = teamSize * 2 - 1;
     clearNetlog();
     const config = await rtcConfig();
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -355,7 +373,7 @@ export class LocalMultiplayerServer {
     });
   }
 
-  /** Signaling dropped: reconnect with capped exponential backoff, then report if nobody has joined. */
+  /** Signaling dropped: reconnect with capped exponential backoff, then report if the room is still waiting for players. */
   private watchSignal(peer: Peer): void {
     if (this.sigTimer !== null || peer.destroyed) return;
     let attempt = 0;
@@ -364,7 +382,7 @@ export class LocalMultiplayerServer {
       if (peer.destroyed || !peer.disconnected) return;
       if (attempt >= 6) {
         netlog('host.signal.lost', `gave up after ${attempt} attempts`);
-        if (!this.joined && !this.inGrace) this.onSignal?.('Lost the connection service. Your room code no longer works. Tap Retry for a new room.');
+        if (!this.inMatch && this.links.size < this.maxGuests) this.onSignal?.('Lost the connection service. Your room code no longer works. Tap Retry for a new room.');
         return;
       }
       attempt++;
@@ -379,25 +397,39 @@ export class LocalMultiplayerServer {
     tick();
   }
 
+  /** Tell a would-be guest the room is full, then hang up. */
+  private rejectFull(conn: DataConnection): void {
+    netlog('host.dc.reject', 'label=ctrl reason=full');
+    const bye = () => {
+      try {
+        conn.send({ t: 'full' });
+      } catch {
+        /* closing */
+      }
+      setTimeout(() => conn.close(), 400);
+    };
+    if (conn.open) bye();
+    else conn.once('open', bye);
+  }
+
   private accept(conn: DataConnection): void {
     netlog('host.peer.connection', `label=${conn.label}`);
     if (conn.label !== 'ctrl') {
       netlog('host.dc.reject', `label=${conn.label} reason=unexpected`);
       return void conn.close();
     }
-    if (this.ctrl) {
-      // A half-open handshake (e.g. a guest retrying) must not block the slot; a live guest does.
-      if (this.joined) {
-        netlog('host.dc.reject', 'label=ctrl reason=already-occupied');
-        return void conn.close();
-      }
+    if (this.links.size >= this.maxGuests) {
+      // A half-open handshake (e.g. a guest retrying) must not take a seat; a live guest does.
+      const stale = [...this.links].find((l) => !l.joined);
+      if (!stale) return this.rejectFull(conn);
       netlog('host.dc.replace', 'half-open ctrl replaced by a new attempt');
-      this.teardownLink();
+      this.dropLink(stale);
     }
-    this.ctrl = conn;
-    this.joinTimer = setTimeout(() => {
-      netlog('host.timeout', `guest handshake expired after 15000ms (ctrlOpen=${Boolean(this.ctrl?.open)} fastOpen=${this.fast?.readyState === 'open'})`);
-      this.linkLost();
+    const L = new Link(conn);
+    this.links.add(L);
+    L.joinTimer = setTimeout(() => {
+      netlog('host.timeout', `guest handshake expired after 15000ms (ctrlOpen=${Boolean(L.ctrl.open)} fastOpen=${L.fast?.readyState === 'open'})`);
+      this.linkLost(L);
     }, 15000);
 
     attachRtcLogging(conn, 'host');
@@ -408,7 +440,7 @@ export class LocalMultiplayerServer {
     if (pc) {
       const orig = pc.ondatachannel;
       pc.ondatachannel = (ev) => {
-        if (ev.channel.label === 'fast') this.adoptFast(conn, ev.channel);
+        if (ev.channel.label === 'fast') this.adoptFast(L, ev.channel);
         else orig?.call(pc, ev);
       };
     } else {
@@ -417,163 +449,197 @@ export class LocalMultiplayerServer {
 
     conn.on('open', () => {
       netlog('host.dc.open', 'label=ctrl');
-      this.checkJoined();
+      this.checkJoined(L);
     });
     conn.on('data', (data) => {
-      if (this.ctrl !== conn) return;
-      this.lastRx = performance.now();
-      if (isCtrl(data)) this.handleCtrl(data);
+      if (!this.links.has(L)) return;
+      L.lastRx = performance.now();
+      if (isCtrl(data)) this.handleCtrl(L, data);
     });
     conn.on('close', () => {
       netlog('host.dc.close', 'label=ctrl');
-      if (this.ctrl === conn) this.linkLost();
+      this.linkLost(L);
     });
     conn.on('error', (err) => {
       netlog('host.dc.error', `label=ctrl ${err.type}: ${err.message}`);
-      if (this.ctrl === conn) this.linkLost();
+      this.linkLost(L);
     });
   }
 
-  private adoptFast(conn: DataConnection, ch: RTCDataChannel): void {
-    if (this.ctrl !== conn || this.fast) return void ch.close();
+  private adoptFast(L: Link, ch: RTCDataChannel): void {
+    if (!this.links.has(L) || L.fast) return void ch.close();
     ch.binaryType = 'arraybuffer';
-    this.fast = ch;
+    L.fast = ch;
     ch.onopen = () => {
       netlog('host.dc.open', 'label=fast');
-      this.checkJoined();
+      this.checkJoined(L);
     };
     ch.onmessage = (e) => {
-      if (this.fast !== ch) return;
-      this.lastRx = performance.now();
+      if (L.fast !== ch) return;
+      L.lastRx = performance.now();
       const buf = toArrayBuffer(e.data);
-      if (buf) this.onFast?.(buf);
+      if (buf && L.slot) this.onFast?.(L.slot, buf);
     };
     ch.onclose = () => {
       netlog('host.dc.close', 'label=fast');
-      if (this.fast === ch) this.linkLost();
+      if (L.fast === ch) this.linkLost(L);
     };
     ch.onerror = () => netlog('host.dc.error', 'label=fast');
     if (ch.readyState === 'open') ch.onopen(new Event('open'));
   }
 
-  private checkJoined(): void {
-    if (this.joined || !this.ctrl?.open || this.fast?.readyState !== 'open') return;
-    this.joined = true;
-    if (this.joinTimer) clearTimeout(this.joinTimer);
-    this.joinTimer = null;
-    this.lastRx = performance.now();
-    this.pingTimer = setInterval(() => {
-      if (performance.now() - this.lastRx > (this.peerAway ? AWAY_DEAD_AFTER_MS : DEAD_AFTER_MS)) {
+  private checkJoined(L: Link): void {
+    if (L.joined || !this.links.has(L) || !L.ctrl.open || L.fast?.readyState !== 'open') return;
+    L.joined = true;
+    if (L.joinTimer) clearTimeout(L.joinTimer);
+    L.joinTimer = null;
+    L.lastRx = performance.now();
+    L.pingTimer = setInterval(() => {
+      if (performance.now() - L.lastRx > (L.away ? AWAY_DEAD_AFTER_MS : DEAD_AFTER_MS)) {
         netlog('host.timeout', 'guest heartbeat expired');
-        return this.linkLost();
+        return this.linkLost(L);
       }
-      this.sendCtrl({ t: 'ping', ts: performance.now() });
+      this.sendCtrl({ t: 'ping', ts: performance.now() }, L);
     }, PING_MS);
-    this.guestId = this.ctrl.peer;
-    netlog('host.joined', this.inGrace ? 'returning guest' : '');
-    if (!this.inGrace) this.onJoin?.(this.ctrl.peer);
+    if (this.inMatch) {
+      // Only a guest that held a seat may come back, and it says so with `ready` + resume (see handleCtrl).
+      L.joinTimer = setTimeout(() => this.linkLost(L), 5000);
+      return void netlog('host.joined', 'returning guest?');
+    }
+    const slot = [1, 2, 3].find((s) => s <= this.maxGuests && !this.seats[s]);
+    if (!slot) return void this.dropLink(L);
+    L.slot = slot;
+    this.seats[slot] = L;
+    netlog('host.joined', `slot=${slot}`);
+    this.onJoin?.(slot);
+    this.onRosterChange?.();
   }
 
-  private handleCtrl(msg: CtrlMsg): void {
+  private handleCtrl(L: Link, msg: CtrlMsg): void {
     switch (msg.t) {
       case 'ping':
-        this.sendCtrl({ t: 'pong', ts: msg.ts });
+        this.sendCtrl({ t: 'pong', ts: msg.ts }, L);
         break;
       case 'pong': {
         const sample = performance.now() - msg.ts;
-        this.rtt = this.rtt ? this.rtt * 0.7 + sample * 0.3 : sample;
+        L.rtt = L.rtt ? L.rtt * 0.7 + sample * 0.3 : sample;
         break;
       }
       case 'away':
-        this.peerAway = !!msg.away;
-        this.onCtrlMsg?.(msg);
+        L.away = !!msg.away;
+        this.onCtrlMsg?.({ ...msg, slot: L.slot });
         break;
       case 'ready':
         if (msg.ver !== PROTOCOL_VERSION) {
           netlog('host.version', `guest=${msg.ver} host=${PROTOCOL_VERSION}`);
-          this.sendCtrl({ t: 'badver', ver: PROTOCOL_VERSION });
+          this.sendCtrl({ t: 'badver', ver: PROTOCOL_VERSION }, L);
           this.onBadVersion?.();
-          setTimeout(() => this.linkLost(), 500);
+          setTimeout(() => this.linkLost(L), 500);
         } else if (msg.resume) {
-          if (!this.inGrace) break;
-          if (this.graceTimer) clearTimeout(this.graceTimer);
-          this.graceTimer = null;
-          this.inGrace = false;
-          netlog('host.resumed');
-          this.sendCtrl({ t: 'resume' });
-          this.onResumed?.();
-        } else if (!this.inGrace) {
-          this.guestNick = sanitizeNick(msg.nick);
-          this.guestReady = true;
-          this.onReady?.();
+          const slot = typeof msg.slot === 'number' ? msg.slot : 0;
+          const grace = this.graces.get(slot);
+          if (L.slot || grace === undefined) break;
+          clearTimeout(grace);
+          this.graces.delete(slot);
+          if (L.joinTimer) clearTimeout(L.joinTimer);
+          L.joinTimer = null;
+          L.slot = slot;
+          this.seats[slot] = L;
+          netlog('host.resumed', `slot=${slot}`);
+          this.sendCtrl({ t: 'resume' }, L);
+          this.onResumed?.(slot);
+        } else if (this.inMatch || !L.slot) {
+          this.sendCtrl({ t: 'full' }, L);
+          setTimeout(() => this.linkLost(L), 500);
+        } else {
+          L.nick = sanitizeNick(msg.nick);
+          L.ready = true;
+          this.onReady?.(L.slot);
+          this.onRosterChange?.();
         }
         break;
       default:
-        this.onCtrlMsg?.(msg);
+        this.onCtrlMsg?.(msg.t === 'rematch' ? { ...msg, slot: L.slot } : msg);
     }
   }
 
-  /** Close the current guest link without telling anyone. */
-  private teardownLink(): void {
-    if (this.pingTimer) clearInterval(this.pingTimer);
-    if (this.joinTimer) clearTimeout(this.joinTimer);
-    this.pingTimer = this.joinTimer = null;
-    const { ctrl, fast } = this;
-    this.ctrl = this.fast = null;
-    this.joined = this.guestReady = this.peerAway = false;
-    this.rtt = 0;
+  /** Close one connection without telling anyone. */
+  private dropLink(L: Link): void {
+    if (L.pingTimer) clearInterval(L.pingTimer);
+    if (L.joinTimer) clearTimeout(L.joinTimer);
+    L.pingTimer = L.joinTimer = null;
+    this.links.delete(L);
+    if (L.slot && this.seats[L.slot] === L) this.seats[L.slot] = null;
+    const { ctrl, fast } = L;
+    L.fast = null;
     if (fast) fast.onclose = fast.onmessage = fast.onopen = null;
     try {
       fast?.close();
     } catch {
       /* already closed */
     }
-    ctrl?.close();
+    ctrl.close();
   }
 
-  /** The guest's link died. In a live match they get GRACE_MS to come back; otherwise they are gone. */
-  private linkLost(): void {
-    if (!this.ctrl && !this.fast) return;
-    const wasJoined = this.joined;
-    const guestId = this.guestId ?? this.ctrl?.peer ?? '';
-    this.teardownLink();
-    if (this.inGrace) return; // a returning guest's retry failed; the grace clock keeps running
-    if (wasJoined && this.inMatch) {
-      this.inGrace = true;
-      netlog('host.grace.start', `${GRACE_MS}ms`);
-      this.onLost?.();
-      this.graceTimer = setTimeout(() => {
-        netlog('host.grace.expired');
-        this.graceTimer = null;
-        this.inGrace = false;
-        this.inMatch = false;
-        this.teardownLink();
-        this.onLeave?.(guestId);
-      }, GRACE_MS);
-    } else if (wasJoined) {
-      this.onLeave?.(guestId);
+  /** A guest's link died. In a live match its seat is held for GRACE_MS; otherwise it is simply gone. */
+  private linkLost(L: Link): void {
+    if (!this.links.has(L)) return;
+    const slot = L.slot;
+    const wasJoined = L.joined;
+    this.dropLink(L);
+    if (!wasJoined || !slot) return;
+    if (!this.inMatch) {
+      this.onLeave?.(slot);
+      return void this.onRosterChange?.();
     }
+    netlog('host.grace.start', `slot=${slot} ${GRACE_MS}ms`);
+    this.onLost?.(slot);
+    this.graces.set(slot, setTimeout(() => {
+      netlog('host.grace.expired', `slot=${slot}`);
+      this.graces.delete(slot);
+      if (!this.seats.some(Boolean) && !this.graces.size) this.inMatch = false;
+      this.onLeave?.(slot);
+    }, GRACE_MS));
   }
 
-  sendCtrl(msg: CtrlMsg): void {
-    try {
-      if (this.ctrl?.open) this.ctrl.send(msg);
-    } catch (e) {
-      netlog('host.send.error', e instanceof Error ? e.message : 'ctrl send failed');
-    }
+  /** Send a ctrl message to one guest, or to every seated guest. */
+  sendCtrl(msg: CtrlMsg, to?: Link): void {
+    const send = (l: Link) => {
+      try {
+        if (l.ctrl.open) l.ctrl.send(msg);
+      } catch (e) {
+        netlog('host.send.error', e instanceof Error ? e.message : 'ctrl send failed');
+      }
+    };
+    if (to) send(to);
+    else for (const l of this.links) if (l.slot) send(l);
   }
 
-  sendFast(buf: ArrayBuffer): void {
-    this.sendFastLagged(buf);
+  /** Send ctrl to one slot (or everyone but `except`). */
+  sendCtrlSlot(msg: CtrlMsg, slot?: number, except?: number): void {
+    for (const l of this.links) if (l.slot && (slot === undefined || l.slot === slot) && l.slot !== except) this.sendCtrl(msg, l);
   }
 
-  /** New seed + the host's current gameplay settings, announced to the guest. */
-  startMatch(settings: object): MatchConfig {
-    const cfg = newMatchConfig(settings, this.matches++ % 2 === 1, getNickname(), this.guestNick); // every other match swaps sides
+  /** Broadcast a snapshot; `ackOf(slot)` patches in each guest's own input ack. */
+  sendFast(buf: ArrayBuffer, ackOf?: (slot: number) => number): void {
+    for (const l of this.links) if (l.slot) l.sendFast(ackOf ? withAck(buf, ackOf(l.slot)) : buf);
+  }
+
+  /** New seed + the host's current gameplay settings, announced to every seated guest. */
+  startMatch(settings: object, teamSize: 1 | 2 = this.maxGuests === 3 ? 2 : 1): MatchConfig {
+    const nicks = [getNickname(), '', '', ''];
+    for (const l of this.links) if (l.slot) nicks[l.slot] = l.nick;
+    const cfg = newMatchConfig(settings, this.matches++ % 2 === 1, nicks.slice(0, teamSize * 2), teamSize); // every other match swaps sides
     this.matchConfig = cfg;
     this.inMatch = true;
-    this.sendCtrl({ t: 'start', seed: cfg.seed, settings: cfg.settings, ver: PROTOCOL_VERSION, swap: cfg.swap, hn: cfg.hostNick, gn: cfg.guestNick });
+    for (const l of this.links) if (l.slot) this.sendCtrl({ t: 'start', seed: cfg.seed, settings: cfg.settings, ver: PROTOCOL_VERSION, swap: cfg.swap, nicks: cfg.nicks, slot: l.slot }, l);
     return cfg;
+  }
+
+  /** The countdown is off (a guest left before the match began): tell the others to go back to waiting. */
+  abortStart(): void {
+    this.inMatch = false;
+    this.sendCtrl({ t: 'abort' });
   }
 
   /** The match is over: a disconnect from now on is a plain leave, not a reconnect case. */
@@ -581,32 +647,56 @@ export class LocalMultiplayerServer {
     this.inMatch = false;
   }
 
+  /** Seated guests, by slot. */
+  liveSlots(): number[] {
+    return [1, 2, 3].filter((s) => this.seats[s]);
+  }
+
+  maxGuestCount(): number {
+    return this.maxGuests;
+  }
+
+  hasGrace(slot: number): boolean {
+    return this.graces.has(slot);
+  }
+
+  roster(): RosterEntry[] {
+    return this.liveSlots().map((slot) => ({ slot, nick: this.seats[slot]!.nick, ready: this.seats[slot]!.ready }));
+  }
+
+  /** Every seat in the room is taken and every guest has said ready. */
+  allReady(): boolean {
+    const r = this.roster();
+    return r.length === this.maxGuests && r.every((e) => e.ready);
+  }
+
+  /** Worst round-trip among the guests (ms). */
   getRtt(): number {
-    return Math.round(this.rtt);
+    let m = 0;
+    for (const l of this.links) m = Math.max(m, l.rtt);
+    return Math.round(m);
   }
 
-  isGuestReady(): boolean {
-    return this.guestReady;
-  }
-
-  onGuestJoined(cb: (guestId: string) => void): void { this.onJoin = cb; }
-  onGuestLeft(cb: (guestId: string) => void): void { this.onLeave = cb; }
-  onGuestReady(cb: () => void): void { this.onReady = cb; }
-  onGuestLost(cb: () => void): void { this.onLost = cb; }
-  onGuestResumed(cb: () => void): void { this.onResumed = cb; }
+  onGuestJoined(cb: (slot: number) => void): void { this.onJoin = cb; }
+  onGuestLeft(cb: (slot: number) => void): void { this.onLeave = cb; }
+  onGuestReady(cb: (slot: number) => void): void { this.onReady = cb; }
+  onGuestLost(cb: (slot: number) => void): void { this.onLost = cb; }
+  onGuestResumed(cb: (slot: number) => void): void { this.onResumed = cb; }
   onSignalLost(cb: (message: string) => void): void { this.onSignal = cb; }
   onVersionMismatch(cb: () => void): void { this.onBadVersion = cb; }
-  onFastData(cb: (buf: ArrayBuffer) => void): void { this.onFast = cb; }
+  onFastData(cb: (slot: number, buf: ArrayBuffer) => void): void { this.onFast = cb; }
   onCtrl(cb: (msg: CtrlMsg) => void): void { this.onCtrlMsg = cb; }
+  onRoster(cb: () => void): void { this.onRosterChange = cb; }
 
   destroy(): void {
-    this.onJoin = this.onLeave = this.onReady = this.onFast = this.onCtrlMsg = undefined;
+    this.onJoin = this.onLeave = this.onReady = this.onFast = this.onCtrlMsg = this.onRosterChange = undefined;
     this.onLost = this.onResumed = this.onSignal = this.onBadVersion = undefined;
-    if (this.graceTimer) clearTimeout(this.graceTimer);
+    for (const t of this.graces.values()) clearTimeout(t);
+    this.graces.clear();
     if (this.sigTimer) clearTimeout(this.sigTimer);
-    this.graceTimer = this.sigTimer = null;
-    this.inGrace = this.inMatch = false;
-    this.teardownLink();
+    this.sigTimer = null;
+    this.inMatch = false;
+    for (const l of [...this.links]) this.dropLink(l);
     this.peer?.destroy();
     this.peer = null;
   }

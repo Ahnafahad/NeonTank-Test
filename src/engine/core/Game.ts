@@ -22,7 +22,7 @@ import { RenderSystem } from '../systems/RenderSystem';
 import { EntitySystem } from '../systems/EntitySystem';
 import type { LANNetworkManager } from '../multiplayer/LANNetworkManager';
 import { mulberry32 } from '../utils/seededRandom';
-import { encodeSnapshot, type NetBullet, type NetMine, type NetInput, type NetSnapshot, type NetTank } from '../multiplayer/netcodec';
+import { encodeSnapshot, MAX_TANKS, type NetBullet, type NetMine, type NetInput, type NetSnapshot, type NetTank } from '../multiplayer/netcodec';
 
 export type GameMode = 'local' | 'ai' | 'lan';
 export type GameState = 'menu' | 'playing' | 'paused' | 'gameover';
@@ -65,9 +65,9 @@ export interface GameSettings {
   scoreLimitEnabled: boolean;
   scoreLimitValue: number;
   bestOf: number; // series length: first to ceil(bestOf / 2) round wins
-  swapSides?: boolean; // rematch: P1 and P2 trade spawn sides
-  nickP1?: string;
-  nickP2?: string;
+  swapSides?: boolean; // rematch: the two sides trade spawn sides
+  teamSize?: number; // online: 1 = 1v1, 2 = 2v2 (synced from the host)
+  nicks?: string[]; // online, by slot: drawn over the tanks in 2v2
 
   // UI features
   minimap: boolean;
@@ -88,6 +88,18 @@ export interface GameSettings {
   localPlayerControls?: 'wasd' | 'arrows'; // For online mode: which controls this client uses
 }
 
+interface GuestIn {
+  queue: { seq: number; input: NetInput }[];
+  last: NetInput;
+  recvSeq: number; // newest seq received (u16)
+  ackSeq: number; // last seq consumed by the sim (u16)
+  emptyTicks: number; // consecutive ticks with no new input
+}
+const newGuestIn = (): GuestIn => ({ queue: [], last: { mx: 0, my: 0, shoot: false, charge: 0, dash: false, mine: false, aim: null }, recvSeq: 0, ackSeq: 0, emptyTicks: 0 });
+
+const WASD: TankControls = { up: 'KeyW', down: 'KeyS', left: 'KeyA', right: 'KeyD', shoot: 'Space', dash: 'ShiftLeft', mine: 'KeyE' };
+const ARROWS: TankControls = { up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', shoot: 'Enter', dash: 'ShiftRight', mine: 'Slash' };
+
 export class Game {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -97,6 +109,7 @@ export class Game {
   private introPowerUp: PowerUp | null = null;
   private lanNetworkManager: LANNetworkManager | null = null;
   private assignedTankId: number | null = null;
+  private nicks: string[] = [];
   private gameRulesSystem!: GameRulesSystem;
   private renderSystem: RenderSystem;
   private entitySystem: EntitySystem;
@@ -107,8 +120,12 @@ export class Game {
   private settings: GameSettings;
 
   // Entities
-  private p1!: Tank;
-  private p2!: Tank;
+  private p1!: Tank; // tanks[0]: the host (team A)
+  private p2!: Tank; // tanks[1]: the 1v1 guest, or team A's second tank in 2v2
+  private tanks: Tank[] = []; // by slot; 2 in 1v1, 4 in 2v2 (A = slots 0, 1; B = slots 2, 3)
+  private teamSize: 1 | 2 = 1;
+  private mySlot = 0; // online: the tank this screen drives
+  private gone = new Set<number>(); // 2v2: slots whose player left for good (their tank stays dead)
   private bullets: Bullet[] = [];
   private powerups: PowerUp[] = [];
   private walls: Wall[] = [];
@@ -117,7 +134,7 @@ export class Game {
   private pads: Pad[] = [];
   private lasers: SweepLaser[] = [];
   private mines: Mine[] = [];
-  private spawns = { p1: new Vector(100, 350), p2: new Vector(900, 350) };
+  private spawnList: Vector[] = [new Vector(100, 350), new Vector(900, 350)]; // by slot
   private particles: Particle[] = []; // legacy; effects live in Fx
   private fx = new Fx();
   private countdown = 0; // sim ticks of round-start countdown left (firing is locked meanwhile)
@@ -152,12 +169,9 @@ export class Game {
   private lastWinner: 1 | 2 | null = null;
   private seriesOver = false; // the round that just ended decided the series
 
-  // P2P host: guest input queue (one consumed per tick)
-  private guestQueue: { seq: number; input: NetInput }[] = [];
-  private guestLast: NetInput = { ...Game.IDLE_INPUT };
-  private guestRecvSeq = 0; // newest seq received (u16)
-  private guestAckSeq = 0; // last seq consumed by the sim (u16)
-  private guestEmptyTicks = 0; // consecutive ticks with no new guest input
+  // P2P host: per-guest input stream, by slot (one input consumed per tick)
+  private guests: GuestIn[] = Array.from({ length: MAX_TANKS }, () => newGuestIn());
+  private ackOf = (slot: number): number => this.guests[slot]?.ackSeq ?? 0; // each guest acks its own stream
 
   // P2P guest: prediction, reconciliation, interpolation
   private inputSeq = 0;
@@ -254,6 +268,9 @@ export class Game {
     if (this.mode === 'lan' && lanNetworkManager) {
       this.lanNetworkManager = lanNetworkManager;
       this.assignedTankId = lanNetworkManager.getAssignedTankId();
+      this.mySlot = this.assignedTankId - 1;
+      this.teamSize = this.settings.teamSize === 2 ? 2 : 1;
+      this.nicks = this.settings.nicks ?? [];
       this.setupLANCallbacks();
     }
 
@@ -274,47 +291,7 @@ export class Game {
     // Create map
     this.createMap();
 
-    // Create players
-    // Define control schemes
-    const wasdControls: TankControls = {
-      up: 'KeyW',
-      down: 'KeyS',
-      left: 'KeyA',
-      right: 'KeyD',
-      shoot: 'Space',
-      dash: 'ShiftLeft',
-      mine: 'KeyE',
-    };
-
-    const arrowControls: TankControls = {
-      up: 'ArrowUp',
-      down: 'ArrowDown',
-      left: 'ArrowLeft',
-      right: 'ArrowRight',
-      shoot: 'Enter',
-      dash: 'ShiftRight',
-      mine: 'Slash',
-    };
-
-    // Assign controls based on mode and settings
-    let p1Controls: TankControls;
-    let p2Controls: TankControls;
-
-    p1Controls = wasdControls;
-    p2Controls = arrowControls;
-
-    // P2P guest drives its own (blue) tank with WASD + Space on its own machine
-    if (this.mode === 'lan' && this.lanNetworkManager && !this.lanNetworkManager.isHost()) {
-      p2Controls = wasdControls;
-    }
-
-    this.p1 = new Tank(1, this.spawns.p1.x, this.spawns.p1.y, Constants.PLAYER1_COLOR, p1Controls);
-    this.p2 = new Tank(2, this.spawns.p2.x, this.spawns.p2.y, Constants.PLAYER2_COLOR, p2Controls);
-
-    // Mark P2 as AI-controlled if in AI mode
-    if (this.mode === 'ai') {
-      this.p2.isAIControlled = true;
-    }
+    this.makeTanks();
 
     this.gameStartTime = Date.now();
     this.suddenDeathActive = false;
@@ -341,7 +318,61 @@ export class Game {
     this.lasers = this.settings.hazards ? map.lasers : [];
     this.pads = map.pads;
     const sp = chooseSpawns(map, mulberry32((this.seed ^ 0x9e3779b9) >>> 0));
-    this.spawns = this.settings.swapSides ? { p1: sp.p2, p2: sp.p1 } : { p1: sp.p1, p2: sp.p2 };
+    // Team A (slots 0, 1) spawns on one side, team B (2, 3) on the opposite one; a rematch swaps them
+    const [a, ab, b, bb] = this.settings.swapSides ? [sp.p2, sp.p2b, sp.p1, sp.p1b] : [sp.p1, sp.p1b, sp.p2, sp.p2b];
+    this.spawnList = this.teamSize === 2 ? [a, ab, b, bb] : [a, b];
+  }
+
+  /** (Re)create every tank at its spawn: 2 for 1v1 / local / AI, 4 for online 2v2. Controls survive a respawn. */
+  private makeTanks(): void {
+    const n = this.teamSize * 2;
+    const old = this.tanks;
+    const guest = this.isGuest();
+    this.tanks = Array.from({ length: n }, (_, i) => {
+      const sp = this.spawnList[i];
+      const team = n === 2 ? i : i >> 1;
+      const color = n === 2 ? (i === 0 ? Constants.PLAYER1_COLOR : Constants.PLAYER2_COLOR) : Constants.TEAM_COLORS[i];
+      // the P2P guest drives its own tank with WASD + Space on its own machine
+      const controls = old[i]?.controls ?? (i === 0 || (guest && i === this.mySlot) ? WASD : ARROWS);
+      const t = new Tank(i + 1, sp.x, sp.y, color, controls);
+      t.team = team;
+      t.angle = team === 0 ? 0 : Math.PI;
+      if (n > 2) t.nick = (this.nicks[i] || `P${i + 1}`).slice(0, 12);
+      if (this.gone.has(i)) t.dead = true;
+      return t;
+    });
+    this.p1 = this.tanks[0];
+    this.p2 = this.tanks[1];
+    // Mark P2 as AI-controlled if in AI mode
+    if (this.mode === 'ai') this.p2.isAIControlled = true;
+  }
+
+  private teamAlive(team: number): boolean {
+    for (const t of this.tanks) if (t.team === team && !t.dead) return true;
+    return false;
+  }
+
+  private teamHealth(team: number): number {
+    let h = 0;
+    for (const t of this.tanks) if (t.team === team && !t.dead) h += t.health;
+    return h;
+  }
+
+  /** Who `me` aims assist toward: the nearest living tank of the other team. */
+  private nearestFoe(me: Tank): Tank {
+    let best = this.tanks[0] === me ? this.tanks[1] : this.tanks[0];
+    let bd = Infinity;
+    for (const t of this.tanks) {
+      if (t.team === me.team || t.dead) continue;
+      const d = (t.pos.x - me.pos.x) ** 2 + (t.pos.y - me.pos.y) ** 2;
+      if (d < bd) { bd = d; best = t; }
+    }
+    return best;
+  }
+
+  /** What a tank can bump into: every tank in 2v2, just the other one in 1v1 (unchanged behaviour). */
+  private foesOf(t: Tank): Tank | readonly Tank[] {
+    return this.tanks.length > 2 ? this.tanks : t === this.p1 ? this.p2 : this.p1;
   }
 
   private spawnPowerUp(): void {
@@ -365,50 +396,65 @@ export class Game {
     if (!net) return;
 
     if (net.isHost()) {
-      net.setCallbacks({ onInputs: (latestSeq, inputs) => this.onGuestInputs(latestSeq, inputs) });
+      net.setCallbacks({
+        onInputs: (slot, latestSeq, inputs) => this.onGuestInputs(slot, latestSeq, inputs),
+        onSlotLeft: (slot) => this.removeSlot(slot),
+      });
     } else {
       net.setCallbacks({
         onSnapshot: (s) => this.onSnapshot(s),
         onRound: (t0) => {
           if (this.finishing && !this.seriesOver) this.resetRound(t0);
         },
+        onSlotLeft: (slot) => this.removeSlot(slot),
         onGameOver: (winner, scores, over) => {
           this.scores = { p1: scores.p1, p2: scores.p2 };
           this.lastWinner = winner;
           this.seriesOver = over;
-          // the host's last snapshot may never arrive: make sure the loser is shown dying
-          (winner === 1 ? this.p2 : this.p1).dead = true;
+          // the host's last snapshot may never arrive: make sure the losing team is shown dying
+          for (const t of this.tanks) if (t.team === (winner === 1 ? 1 : 0)) t.dead = true;
           this.beginFinish();
         },
       });
     }
   }
 
-  private onGuestInputs(latestSeq: number, inputs: NetInput[]): void {
+  /** 2v2: a player left for good. Its tank is out (counts as dead) for the rest of the match. */
+  private removeSlot(slot: number): void {
+    this.gone.add(slot);
+    const t = this.tanks[slot];
+    if (t) t.dead = true;
+  }
+
+  private onGuestInputs(slot: number, latestSeq: number, inputs: NetInput[]): void {
+    const g = this.guests[slot];
+    if (!g) return;
     const n = inputs.length;
     for (let i = 0; i < n; i++) {
       const seq = (latestSeq - (n - 1 - i)) & 0xffff;
-      const ahead = (seq - this.guestRecvSeq) & 0xffff;
+      const ahead = (seq - g.recvSeq) & 0xffff;
       if (ahead === 0 || ahead >= 0x8000) continue; // duplicate or older than what we have
-      this.guestRecvSeq = seq;
-      this.guestQueue.push({ seq, input: inputs[i] });
+      g.recvSeq = seq;
+      g.queue.push({ seq, input: inputs[i] });
     }
   }
 
-  /** Host: the guest input to use this tick (one queued input per tick). */
-  private nextGuestKeys(): Record<string, boolean> {
-    while (this.guestQueue.length > 3) this.guestQueue.shift(); // keep input latency bounded
-    const next = this.guestQueue.shift();
+  /** Host: the input of the guest in `slot` to use this tick (one queued input per tick). */
+  private nextGuestKeys(slot: number): Record<string, boolean> {
+    const g = this.guests[slot];
+    const tank = this.tanks[slot];
+    while (g.queue.length > 3) g.queue.shift(); // keep input latency bounded
+    const next = g.queue.shift();
     if (next) {
-      this.guestLast = next.input; // queue empty -> repeat the last input...
-      this.guestAckSeq = next.seq;
-      this.guestEmptyTicks = 0;
-    } else if (++this.guestEmptyTicks > 12) {
-      this.guestLast = { ...Game.IDLE_INPUT }; // ...but not forever (frozen/lagging guest)
+      g.last = next.input; // queue empty -> repeat the last input...
+      g.ackSeq = next.seq;
+      g.emptyTicks = 0;
+    } else if (++g.emptyTicks > 12) {
+      g.last = { ...Game.IDLE_INPUT }; // ...but not forever (frozen/lagging guest)
     }
-    const { mx, my, shoot, dash, mine, aim } = this.guestLast;
-    const c = this.p2.controls;
-    this.p2.aimInput = aim;
+    const { mx, my, shoot, dash, mine, aim } = g.last;
+    const c = tank.controls;
+    tank.aimInput = aim;
     const dz = Constants.INPUT_DEADZONE;
     const keys: Record<string, boolean> = {};
     if (mx > dz) keys[c.right] = true;
@@ -431,6 +477,7 @@ export class Game {
 
   private toNetTank(t: Tank): NetTank {
     return {
+      slot: t.id - 1, team: t.team,
       x: t.pos.x, y: t.pos.y, rot: t.angle, vx: 0, vy: 0,
       health: t.health, ammo: t.ammo,
       charge: Math.min(1, t.chargeLevel / t.chargeThreshold),
@@ -449,11 +496,11 @@ export class Game {
     const mines: NetMine[] = this.mines.map((m) => ({ id: m.netId, x: m.x, y: m.y, owner: m.ownerId - 1, armed: m.armed }));
     const snap: NetSnapshot = {
       tick: this.simTicks,
-      ack: this.guestAckSeq,
+      ack: 0, // patched per guest on send (ackOf)
       score1: this.scores.p1,
       score2: this.scores.p2,
       timeLeft: this.simTimeMs / 1000,
-      tanks: [this.toNetTank(this.p1), this.toNetTank(this.p2)],
+      tanks: this.tanks.map((t) => this.toNetTank(t)),
       bullets,
       powerups: this.powerups.map((p) => ({
         id: p.netId, type: POWERUP_TYPES.indexOf(p.type), x: p.pos.x, y: p.pos.y, tele: p.spawnTimer > 0, blink: p.blinking,
@@ -461,7 +508,7 @@ export class Game {
       mines,
       crates: this.crates.map((c, index) => ({ index, hp: c.active ? c.health : 0 })),
     };
-    this.lanNetworkManager?.sendSnapshot(encodeSnapshot(snap));
+    this.lanNetworkManager?.sendSnapshot(encodeSnapshot(snap), this.ackOf);
   }
 
   private applyNetTank(tank: Tank, nt: NetTank, ownPose: boolean): void {
@@ -494,12 +541,13 @@ export class Game {
     const dz = Constants.INPUT_DEADZONE;
     const mx = input.mx > dz ? 1 : input.mx < -dz ? -1 : 0;
     const my = input.my > dz ? 1 : input.my < -dz ? -1 : 0;
-    this.p2.applyMovement(mx, my, this.walls, this.crates, this.p1, { aim: input.aim, dash: input.dash, pads: this.pads });
+    this.tanks[this.mySlot].applyMovement(mx, my, this.walls, this.crates, this.tanks, { aim: input.aim, dash: input.dash, pads: this.pads });
   }
 
   /** Guest: a snapshot arrived. Reconcile own tank, buffer the rest for interpolation. */
   private onSnapshot(s: NetSnapshot): void {
     if (this.state !== 'playing' || this.finishing) return; // between rounds the host sends nothing; late packets are stale
+    if (s.tanks.length !== this.tanks.length) return; // not this match's roster
     const last = this.snapBuf[this.snapBuf.length - 1];
     if (last && ((s.tick - last.s.tick) | 0) <= 0) return; // stale or duplicate (unordered channel)
 
@@ -517,17 +565,17 @@ export class Game {
     if (d < 0x8000) this.ackSeq += d;
 
     // Reconcile: authoritative pose, then replay inputs the host hasn't consumed yet
-    const me = this.p2;
+    const me = this.tanks[this.mySlot];
     const shownX = me.pos.x + this.renderOffset.x;
     const shownY = me.pos.y + this.renderOffset.y;
-    this.applyNetTank(me, s.tanks[1], true);
+    this.applyNetTank(me, s.tanks[this.mySlot], true);
     while (this.pendingInputs.length && this.pendingInputs[0].seq <= this.ackSeq) this.pendingInputs.shift();
     if (!me.dead) for (const p of this.pendingInputs) this.predictMove(p.input);
     this.renderOffset.x = shownX - me.pos.x;
     this.renderOffset.y = shownY - me.pos.y;
     if (Math.hypot(this.renderOffset.x, this.renderOffset.y) > 120) this.renderOffset = { x: 0, y: 0 };
 
-    this.applyNetTank(this.p1, s.tanks[0], false);
+    for (let i = 0; i < this.tanks.length; i++) if (i !== this.mySlot) this.applyNetTank(this.tanks[i], s.tanks[i], false);
     this.scores = { p1: s.score1, p2: s.score2 };
     this.simTimeMs = s.timeLeft * 1000;
     for (const c of s.crates) {
@@ -560,11 +608,15 @@ export class Game {
     }
     const k = a === b || b.t <= a.t ? 1 : (rt - a.t) / (b.t - a.t);
 
-    const ra = a.s.tanks[0];
-    const rb = b.s.tanks[0];
-    this.p1.pos.x = this.lerp(ra.x, rb.x, k);
-    this.p1.pos.y = this.lerp(ra.y, rb.y, k);
-    this.p1.angle = this.lerpAngle(ra.rot, rb.rot, k);
+    for (let i = 0; i < this.tanks.length; i++) {
+      if (i === this.mySlot) continue;
+      const ra = a.s.tanks[i];
+      const rb = b.s.tanks[i];
+      const t = this.tanks[i];
+      t.pos.x = this.lerp(ra.x, rb.x, k);
+      t.pos.y = this.lerp(ra.y, rb.y, k);
+      t.angle = this.lerpAngle(ra.rot, rb.rot, k);
+    }
 
     // No per-frame allocation: scratch arrays are reused and stale entities are pruned by frame stamp
     const stamp = ++this.stamp;
@@ -579,7 +631,7 @@ export class Game {
       if (!bullet) {
         bullet = new Bullet(
           x, y, Math.atan2(nb.vy, nb.vx),
-          nb.owner === 0 ? Constants.PLAYER1_COLOR : Constants.PLAYER2_COLOR,
+          this.tanks[nb.owner]?.color ?? Constants.PLAYER1_COLOR,
           nb.owner + 1, Game.BULLET_TYPES[nb.type] ?? 'NORMAL'
         );
         this.netBullets.set(nb.id, bullet);
@@ -625,7 +677,8 @@ export class Game {
   }
 
   private updateGuest(keys: Record<string, boolean>): void {
-    const c = this.p2.controls;
+    const me = this.tanks[this.mySlot];
+    const c = me.controls;
     const input: NetInput = {
       mx: (keys[c.right] ? 1 : 0) - (keys[c.left] ? 1 : 0),
       my: (keys[c.down] ? 1 : 0) - (keys[c.up] ? 1 : 0),
@@ -633,7 +686,7 @@ export class Game {
       charge: 0,
       dash: !!keys[c.dash],
       mine: !!keys[c.mine],
-      aim: this.touchAim(1, this.p2, this.p1),
+      aim: this.touchAim(1, me, this.nearestFoe(me)),
     };
     const seq = ++this.inputSeq;
     this.pendingInputs.push({ seq, input });
@@ -642,7 +695,7 @@ export class Game {
     if (this.recentInputs.length > 4) this.recentInputs.shift();
     this.lanNetworkManager?.sendInputs(seq & 0xffff, this.recentInputs);
 
-    if (!this.p2.dead) this.predictMove(input);
+    if (!me.dead) this.predictMove(input);
 
     // Reconciliation corrections fade out over ~100 ms instead of snapping
     this.renderOffset.x *= 0.85;
@@ -650,7 +703,7 @@ export class Game {
     if (Math.abs(this.renderOffset.x) < 0.01 && Math.abs(this.renderOffset.y) < 0.01) this.renderOffset = { x: 0, y: 0 };
 
     // Reload bar runs locally between snapshots
-    for (const t of [this.p1, this.p2]) if (t.isReloading && t.reloadTimer > 0) t.reloadTimer--;
+    for (const t of this.tanks) if (t.isReloading && t.reloadTimer > 0) t.reloadTimer--;
 
     this.syncRing();
     this.mines.forEach((m) => m.update());
@@ -683,7 +736,7 @@ export class Game {
     // Round-start countdown: tanks may move but nobody can fire or lay mines
     const locked = this.countdown > 0;
     if (locked) this.countdown--;
-    this.p1.fireLocked = this.p2.fireLocked = locked;
+    for (const t of this.tanks) t.fireLocked = locked;
     const keys = this.inputManager.getKeyboardState();
 
     // P2P guest: predict own tank, render the host's world; the host runs the real sim
@@ -699,9 +752,9 @@ export class Game {
     // Update tanks (the 2 s power-up telegraph, ring and map gadgets are part of the same fixed step)
     this.syncRing();
     const ring = this.suddenDeathActive ? this.ringRadius : null;
-    this.p1.aimInput = this.touchAim(1, this.p1, this.p2);
+    this.p1.aimInput = this.touchAim(1, this.p1, this.nearestFoe(this.p1));
     const p1Bullets = this.p1.update(
-      p1Keys, this.walls, this.crates, this.hazards, this.p2, ring, this.settings, this.pads
+      p1Keys, this.walls, this.crates, this.hazards, this.foesOf(this.p1), ring, this.settings, this.pads
     );
     this.pushBullets(p1Bullets);
     this.tryDropMine(this.p1, p1Keys);
@@ -720,17 +773,25 @@ export class Game {
       this.p2.aimInput = aiInput.targetAngle ?? this.p2.angle;
       p2Keys = this.tankAI.getVirtualKeyState(aiInput, this.p2.controls);
     } else if (this.mode === 'lan') {
-      // P2P host: P2 is the remote guest (also sets p2.aimInput)
-      p2Keys = this.nextGuestKeys();
+      // P2P host: P2 is the remote guest in slot 1 (also sets p2.aimInput)
+      p2Keys = this.nextGuestKeys(1);
     } else {
       this.p2.aimInput = this.touchAim(2, this.p2, this.p1);
     }
 
     const p2Bullets = this.p2.update(
-      p2Keys, this.walls, this.crates, this.hazards, this.p1, ring, this.settings, this.pads
+      p2Keys, this.walls, this.crates, this.hazards, this.foesOf(this.p2), ring, this.settings, this.pads
     );
     this.pushBullets(p2Bullets);
     this.tryDropMine(this.p2, p2Keys);
+
+    // 2v2 host: the other team's tanks are remote guests too
+    for (let i = 2; i < this.tanks.length; i++) {
+      const t = this.tanks[i];
+      const keys4 = this.nextGuestKeys(i);
+      this.pushBullets(t.update(keys4, this.walls, this.crates, this.hazards, this.tanks, ring, this.settings, this.pads));
+      this.tryDropMine(t, keys4);
+    }
 
     this.stepWorld();
 
@@ -780,8 +841,8 @@ export class Game {
 
   /** Someone died this tick: end the match. A double kill is decided by the seeded RNG (explicit, host-only). */
   private resolveDeaths(): boolean {
-    const d1 = this.p1.dead;
-    const d2 = this.p2.dead;
+    const d1 = !this.teamAlive(0);
+    const d2 = !this.teamAlive(1);
     if (!d1 && !d2) return false;
     this.endGame(d1 && d2 ? (this.rng() < 0.5 ? 1 : 2) : d1 ? 2 : 1);
     return true;
@@ -792,9 +853,9 @@ export class Game {
     if (this.resolveDeaths()) return;
 
     // Time limit (local/AI/host): higher health wins, a dead level race goes to overtime
-    const result = this.gameRulesSystem.checkTimeLimit(this.settings, this.scores, this.p1.health, this.p2.health);
+    const result = this.gameRulesSystem.checkTimeLimit(this.settings, this.scores, this.teamHealth(0), this.teamHealth(1));
     if (result === 'OT') {
-      this.p1.health = this.p2.health = 1; // overtime: the next hit wins
+      for (const t of this.tanks) t.health = 1; // overtime: the next hit wins
     } else if (result !== null) {
       this.endGame(result);
       return;
@@ -820,17 +881,13 @@ export class Game {
         continue;
       }
 
-      // Check P1 collision
-      if (p.isCollidingWith(this.p1.pos, 25)) {
-        this.p1.applyPowerUp(p.type);
-        this.powerups.splice(i, 1);
-        continue;
-      }
-
-      // Check P2 collision
-      if (p.isCollidingWith(this.p2.pos, 25)) {
-        this.p2.applyPowerUp(p.type);
-        this.powerups.splice(i, 1);
+      for (const t of this.tanks) {
+        if (t.dead && this.tanks.length > 2) continue; // 2v2: a fallen tank can't take pick-ups
+        if (p.isCollidingWith(t.pos, 25)) {
+          t.applyPowerUp(p.type);
+          this.powerups.splice(i, 1);
+          break;
+        }
       }
     }
 
@@ -838,7 +895,7 @@ export class Game {
     if (this.simTicks % BALANCE.laser.everyTicks === 0) {
       const t = this.simTimeMs / 1000;
       for (const laser of this.lasers) {
-        for (const tank of [this.p1, this.p2]) {
+        for (const tank of this.tanks) {
           if (!tank.dead && laser.hits(tank.pos.x, tank.pos.y, t)) tank.hit(false, BALANCE.laser.damage);
         }
       }
@@ -848,8 +905,8 @@ export class Game {
     for (let i = this.mines.length - 1; i >= 0; i--) {
       const m = this.mines[i];
       m.update();
-      if (!m.armed || !([this.p1, this.p2].some((t) => !t.dead && Math.hypot(t.pos.x - m.x, t.pos.y - m.y) < BALANCE.mine.trigger))) continue;
-      for (const t of [this.p1, this.p2]) {
+      if (!m.armed || !(this.tanks.some((t) => !t.dead && Math.hypot(t.pos.x - m.x, t.pos.y - m.y) < BALANCE.mine.trigger))) continue;
+      for (const t of this.tanks) {
         if (!t.dead && Math.hypot(t.pos.x - m.x, t.pos.y - m.y) < BALANCE.mine.blast) t.hit(false, BALANCE.mine.damage);
       }
       this.mines.splice(i, 1);
@@ -866,11 +923,11 @@ export class Game {
       }
 
       // Hit detection
-      for (const tank of [this.p1, this.p2]) {
+      for (const tank of this.tanks) {
         if (tank.dead) continue;
 
-        // Skip self-hit if friendly fire is off
-        if (!this.settings.friendlyFire && b.ownerId === tank.id) continue;
+        // Friendly fire is always off in 2v2 (teammates); in 1v1 the setting decides whether your own bullet can hit you
+        if (this.teamSize === 2 ? this.tanks[b.ownerId - 1]?.team === tank.team : !this.settings.friendlyFire && b.ownerId === tank.id) continue;
 
         // Collision check
         if (
@@ -929,20 +986,22 @@ export class Game {
       this.interpolateWorld(performance.now());
     }
     // Derive every visual/sound event from what changed on screen (identical on host, guest, local, AI)
-    const tanks: [Tank, Tank] = [this.p1, this.p2];
+    const tanks = this.tanks;
     this.fx.observe(tanks, this.bullets, this.powerups, this.mines, this.crates);
     this.fx.update(tanks);
     this.fx.countdown(this.countdown);
     const o = this.renderOffset;
     const shifted = isGuest && (o.x !== 0 || o.y !== 0);
+    const me = this.tanks[this.mySlot];
     if (shifted) {
-      this.p2.pos.x += o.x;
-      this.p2.pos.y += o.y;
+      me.pos.x += o.x;
+      me.pos.y += o.y;
     }
 
-    // Cloak: the owner still sees their own tank; everyone else barely does
-    const viewer = this.mode === 'ai' ? 1 : this.mode === 'lan' ? (isGuest ? 2 : 1) : 0;
-    for (const t of [this.p1, this.p2]) t.cloakAlpha = viewer === 0 ? 0.3 : viewer === t.id ? 0.5 : 0.1;
+    // Cloak: the owner (and in 2v2 their teammate) still sees the tank; everyone else barely does
+    const viewer = this.mode === 'ai' ? 1 : this.mode === 'lan' ? this.mySlot + 1 : 0;
+    const viewerTeam = this.tanks[viewer - 1]?.team ?? -1;
+    for (const t of this.tanks) t.cloakAlpha = viewer === 0 ? 0.3 : viewer === t.id || (this.teamSize === 2 && t.team === viewerTeam) ? 0.5 : 0.1;
 
     const cw = this.canvas.width || Constants.GAME_WIDTH;
     const ch = this.canvas.height || Constants.GAME_HEIGHT;
@@ -968,7 +1027,7 @@ export class Game {
       this.renderSystem.render(
         this.ctx,
         {
-          tanks: [this.p1, this.p2],
+          tanks: this.tanks,
           bullets: this.bullets,
           powerups: this.powerups,
           walls: this.walls,
@@ -993,8 +1052,8 @@ export class Game {
       this.ctx.restore();
       this.fx.drawScreen(this.ctx, cw, ch, scale, this.countdown);
       if (shifted) {
-        this.p2.pos.x -= o.x;
-        this.p2.pos.y -= o.y;
+        me.pos.x -= o.x;
+        me.pos.y -= o.y;
       }
     }
   }
@@ -1036,7 +1095,8 @@ export class Game {
     this.finishing = false;
     this.countdown = COUNTDOWN_TICKS;
     const guest = this.mode === 'lan' && !!this.lanNetworkManager && !this.lanNetworkManager.isHost();
-    this.fx.viewer = this.mode === 'local' ? -1 : guest ? 1 : 0;
+    this.fx.viewer = this.mode === 'local' ? -1 : guest ? this.mySlot : 0;
+    this.fx.viewerTeam = this.tanks[this.fx.viewer]?.team ?? -1;
     this.fx.hitDelayMs = guest ? Game.INTERP_DELAY_MS : 0;
     sfx.startMusic();
     this.lastPowerUpTime = this.simTimeMs;
@@ -1064,17 +1124,17 @@ export class Game {
     this.netPowerups.clear();
     this.fx.reset();
     this.createMap(); // same seed: same walls; crates come back whole
-    this.p1 = new Tank(1, this.spawns.p1.x, this.spawns.p1.y, Constants.PLAYER1_COLOR, this.p1.controls);
-    this.p2 = new Tank(2, this.spawns.p2.x, this.spawns.p2.y, Constants.PLAYER2_COLOR, this.p2.controls);
-    if (this.mode === 'ai') this.p2.isAIControlled = true;
+    this.makeTanks();
     this.gameRulesSystem.reset(t0);
     this.suddenDeathActive = false;
     this.ringRadius = BALANCE.ring.startRadius;
     this.ringWarn = false;
     this.lastPowerUpTime = t0;
-    this.guestQueue = [];
-    this.guestLast = { ...Game.IDLE_INPUT };
-    this.guestEmptyTicks = 0;
+    for (const g of this.guests) {
+      g.queue = [];
+      g.last = { ...Game.IDLE_INPUT };
+      g.emptyTicks = 0;
+    }
     this.pendingInputs = [];
     this.recentInputs = [];
     this.snapBuf = [];
@@ -1111,7 +1171,7 @@ export class Game {
       // Network timing is stale after a pause: re-learn the host clock, drop queued inputs.
       this.clockOffset = null;
       this.snapBuf = [];
-      this.guestQueue = [];
+      for (const g of this.guests) g.queue = [];
       this.animationFrameId = requestAnimationFrame(this.gameLoop);
     }
   }
@@ -1123,9 +1183,7 @@ export class Game {
     this.fx.reset();
     this.createMap();
 
-    this.p1 = new Tank(1, this.spawns.p1.x, this.spawns.p1.y, Constants.PLAYER1_COLOR, this.p1.controls);
-    this.p2 = new Tank(2, this.spawns.p2.x, this.spawns.p2.y, Constants.PLAYER2_COLOR, this.p2.controls);
-    if (this.mode === 'ai') this.p2.isAIControlled = true;
+    this.makeTanks();
 
     this.gameStartTime = Date.now();
     this.simTimeMs = 0;
@@ -1137,9 +1195,7 @@ export class Game {
     this.netMines.clear();
     this.lastWinner = null;
     this.seriesOver = false;
-    this.guestQueue = [];
-    this.guestLast = { ...Game.IDLE_INPUT };
-    this.guestRecvSeq = this.guestAckSeq = this.guestEmptyTicks = 0;
+    this.guests = Array.from({ length: MAX_TANKS }, () => newGuestIn());
     this.rng = mulberry32(this.seed);
     this.pendingInputs = [];
     this.recentInputs = [];
@@ -1160,7 +1216,7 @@ export class Game {
     if (this.finishing) return;
     this.finishing = true;
     this.beatLeft = END_BEAT_MS;
-    this.fx.roundEnd((this.lastWinner ?? 1) as 1 | 2, this.scores.p1, this.scores.p2);
+    this.fx.roundEnd((this.lastWinner ?? 1) as 1 | 2, this.scores.p1, this.scores.p2, this.teamSize === 2 ? (this.lastWinner === 2 ? 'ORANGE' : 'CYAN') : undefined);
   }
 
   private endGame(winnerId: number): void {
@@ -1219,6 +1275,14 @@ export class Game {
       overtime: this.settings.timeLimitEnabled && this.gameRulesSystem.getGameTime() >= this.settings.timeLimitSeconds * 1000,
       p1Mines: this.p1.mines, p2Mines: this.p2.mines,
       p1Dash: this.p1.dashCd === 0, p2Dash: this.p2.dashCd === 0,
+      // 2v2 only: every tank by slot (empty in 1v1, which keeps using the p1/p2 fields)
+      t4: this.teamSize === 2
+        ? this.tanks.map((t) => ({
+          nick: t.nick, team: t.team, hp: Math.max(0, Math.round(t.health)), max: Math.round(t.maxHealth), fx: effects(t),
+          ammo: t.ammo, maxAmmo: t.maxAmmo, reloading: t.isReloading, charge: this.settings.charging ? charge(t) : 0,
+          mines: t.mines, dash: t.dashCd === 0, out: this.gone.has(t.id - 1),
+        }))
+        : [],
     };
   }
 
@@ -1260,6 +1324,21 @@ export class Game {
     };
   }
 
+  /** The tank this screen drives (the host's, or the guest's own seat). */
+  public getMyTank(): Tank {
+    return this.tanks[this.mySlot];
+  }
+
+  /** Any tank by slot (test hook). */
+  public getTank(slot: number): Tank | undefined {
+    return this.tanks[slot];
+  }
+
+  /** 1 / 2: the team (A / B) this screen plays for. */
+  public getMyTeam(): 1 | 2 {
+    return (this.tanks[this.mySlot]?.team ?? 0) === 0 ? 1 : 2;
+  }
+
   public getP1Health(): number {
     return this.p1.health;
   }
@@ -1280,7 +1359,7 @@ export class Game {
     if (this.animationFrameId) {
       cancelAnimationFrame(this.animationFrameId);
     }
-    this.lanNetworkManager?.setCallbacks({ onInputs: undefined, onSnapshot: undefined, onGameOver: undefined, onRound: undefined });
+    this.lanNetworkManager?.setCallbacks({ onInputs: undefined, onSnapshot: undefined, onGameOver: undefined, onRound: undefined, onSlotLeft: undefined });
     this.fx.reset();
     sfx.stopMusic();
     this.inputManager.destroy();

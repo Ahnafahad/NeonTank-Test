@@ -64,6 +64,8 @@ export const Constants = {
   // Colors
   PLAYER1_COLOR: '#00ffff',
   PLAYER2_COLOR: '#ff8800',
+  // 2v2 by slot: team A = cyan family (host + guest 1), team B = orange family (guests 2, 3)
+  TEAM_COLORS: ['#00ffff', '#4aa8ff', '#ff8800', '#ff3d5a'],
   BACKGROUND_COLOR: '#050505',
   GRID_COLOR: '#1a1a1a',
 } as const;

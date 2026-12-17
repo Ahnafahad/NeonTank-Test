@@ -26,20 +26,28 @@ export interface MapData {
  * Pick start positions: the preset spawn plus a few shifted candidates, each point-reflected for the
  * enemy so they always start far apart (>= 550 px) and never inside cover. Seeded: host and guest agree.
  */
-export function chooseSpawns(m: MapData, rng: () => number): { p1: Vector; p2: Vector } {
+export function chooseSpawns(m: MapData, rng: () => number): { p1: Vector; p2: Vector; p1b: Vector; p2b: Vector } {
   const base = m.spawnPoints;
   const cover = [...m.walls, ...m.crates];
   const clear = (v: Vector) =>
     v.x >= 40 && v.x <= Constants.GAME_WIDTH - 40 && v.y >= 40 && v.y <= Constants.GAME_HEIGHT - 40 &&
     !cover.some((w) => v.x > w.x - 32 && v.x < w.x + w.w + 32 && v.y > w.y - 32 && v.y < w.y + w.h + 32) &&
     !m.hazards.some((h) => h.isPointInside(v.x, v.y));
+  const mirror = (v: Vector) => new Vector(Constants.GAME_WIDTH - v.x, Constants.GAME_HEIGHT - v.y);
   const cands: { p1: Vector; p2: Vector }[] = [base];
   for (const [dx, dy] of [[0, -130], [0, 130], [0, -65], [0, 65], [45, -90], [45, 90]]) {
     const p1 = new Vector(base.p1.x + dx, base.p1.y + dy);
-    const p2 = new Vector(Constants.GAME_WIDTH - p1.x, Constants.GAME_HEIGHT - p1.y);
+    const p2 = mirror(p1);
     if (clear(p1) && clear(p2) && p1.distanceTo(p2) >= 550) cands.push({ p1, p2 });
   }
-  return cands[Math.floor(rng() * cands.length)];
+  const pick = cands[Math.floor(rng() * cands.length)];
+  // 2v2 partner spawn: next to p1, its point-reflection next to p2 (no rng use: 1v1 spawn picks stay identical)
+  let p1b = pick.p1;
+  for (const [dx, dy] of [[0, 75], [0, -75], [0, 110], [0, -110], [50, 75], [50, -75], [-40, 75], [-40, -75], [75, 0], [0, 150], [0, -150], [90, 90], [90, -90]]) {
+    const c = new Vector(pick.p1.x + dx, pick.p1.y + dy);
+    if (clear(c) && clear(mirror(c)) && c.distanceTo(pick.p1) >= 60 && c.distanceTo(mirror(pick.p1)) >= 450) { p1b = c; break; }
+  }
+  return { ...pick, p1b, p2b: mirror(p1b) };
 }
 
 export class MapGenerator {
