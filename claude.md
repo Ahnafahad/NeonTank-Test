@@ -1,3 +1,5 @@
+> **STALE — read `HANDOVER.md` first.** This file describes the old Socket.IO/Render design. Online play is now PeerJS P2P (host-authoritative), DB is Turso, $0 budget. HANDOVER.md wins on any conflict.
+
 # Neon Tank Duel - Complete Documentation
 
 ## Project Overview
