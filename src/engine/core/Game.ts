@@ -150,6 +150,7 @@ export class Game {
   private simTimeMs = 0; // simulated clock: advances exactly TICK_MS per tick
   private simTicks = 0;
   private rng: () => number;
+  private seed = 0;
   private nextNetId = 1;
   private lastWinner: 1 | 2 | null = null;
 
@@ -158,6 +159,7 @@ export class Game {
   private guestLast: NetInput = { mx: 0, my: 0, shoot: false, charge: 0 };
   private guestRecvSeq = 0; // newest seq received (u16)
   private guestAckSeq = 0; // last seq consumed by the sim (u16)
+  private guestEmptyTicks = 0; // consecutive ticks with no new guest input
 
   // P2P guest: prediction, reconciliation, interpolation
   private inputSeq = 0;
@@ -165,6 +167,7 @@ export class Game {
   private pendingInputs: { seq: number; input: NetInput }[] = [];
   private recentInputs: NetInput[] = [];
   private snapBuf: { t: number; s: NetSnapshot }[] = [];
+  private clockOffset: number | null = null; // local performance.now() minus host tick time (ms), smoothed
   private renderOffset = { x: 0, y: 0 }; // visual smoothing of reconciliation corrections
   private netBullets = new Map<number, Bullet>();
   private netPowerups = new Map<number, PowerUp>();
@@ -204,7 +207,8 @@ export class Game {
     this.ctx = ctx;
 
     this.mode = mode;
-    this.rng = mulberry32(seed ?? (Math.random() * 0x100000000) >>> 0);
+    this.seed = seed ?? (Math.random() * 0x100000000) >>> 0;
+    this.rng = mulberry32(this.seed);
     this.renderSystem = new RenderSystem();
     this.entitySystem = new EntitySystem();
     this.inputManager = new InputManager();
@@ -460,19 +464,23 @@ export class Game {
 
   /** Host: the guest input to use this tick (one queued input per tick). */
   private nextGuestKeys(): Record<string, boolean> {
-    while (this.guestQueue.length > 6) this.guestQueue.shift(); // keep input latency bounded
+    while (this.guestQueue.length > 3) this.guestQueue.shift(); // keep input latency bounded
     const next = this.guestQueue.shift();
     if (next) {
-      this.guestLast = next.input; // queue empty -> repeat the last input
+      this.guestLast = next.input; // queue empty -> repeat the last input...
       this.guestAckSeq = next.seq;
+      this.guestEmptyTicks = 0;
+    } else if (++this.guestEmptyTicks > 12) {
+      this.guestLast = { mx: 0, my: 0, shoot: false, charge: 0 }; // ...but not forever (frozen/lagging guest)
     }
     const { mx, my, shoot } = this.guestLast;
     const c = this.p2.controls;
+    const dz = Constants.INPUT_DEADZONE;
     const keys: Record<string, boolean> = {};
-    if (mx > 0.5) keys[c.right] = true;
-    else if (mx < -0.5) keys[c.left] = true;
-    if (my > 0.5) keys[c.down] = true;
-    else if (my < -0.5) keys[c.up] = true;
+    if (mx > dz) keys[c.right] = true;
+    else if (mx < -dz) keys[c.left] = true;
+    if (my > dz) keys[c.down] = true;
+    else if (my < -dz) keys[c.up] = true;
     if (shoot) keys[c.shoot] = true;
     return keys;
   }
@@ -538,8 +546,9 @@ export class Game {
 
   /** Guest: same movement step the host uses (no shooting; the host spawns bullets). */
   private predictMove(input: NetInput): void {
-    const mx = input.mx > 0.5 ? 1 : input.mx < -0.5 ? -1 : 0;
-    const my = input.my > 0.5 ? 1 : input.my < -0.5 ? -1 : 0;
+    const dz = Constants.INPUT_DEADZONE;
+    const mx = input.mx > dz ? 1 : input.mx < -dz ? -1 : 0;
+    const my = input.my > dz ? 1 : input.my < -dz ? -1 : 0;
     this.p2.applyMovement(mx, my, this.walls, this.crates, this.p1);
   }
 
@@ -549,7 +558,13 @@ export class Game {
     const last = this.snapBuf[this.snapBuf.length - 1];
     if (last && ((s.tick - last.s.tick) | 0) <= 0) return; // stale or duplicate (unordered channel)
 
-    this.snapBuf.push({ t: performance.now(), s });
+    // Timestamp by the host's tick, not by arrival: network jitter then can't clump the snapshots.
+    const hostMs = s.tick * Game.TICK_MS;
+    const sample = performance.now() - hostMs;
+    this.clockOffset = this.clockOffset === null || sample < this.clockOffset
+      ? sample // the fastest packet is the best clock estimate
+      : this.clockOffset + (sample - this.clockOffset) * 0.02; // drift slowly upward
+    this.snapBuf.push({ t: hostMs + this.clockOffset, s });
     if (this.snapBuf.length > 20) this.snapBuf.shift();
 
     // Unwrap the u16 ack into our monotonically increasing seq space
@@ -1536,7 +1551,7 @@ export class Game {
           b.pos.y > tank.pos.y - 18 &&
           b.pos.y < tank.pos.y + 18
         ) {
-          const damage = tank.hit();
+          const damage = tank.hit(false, b.damage);
           b.active = false;
           this.createExplosion(b.pos.x, b.pos.y, b.color, 8);
 
@@ -1675,6 +1690,7 @@ export class Game {
   }
 
   public pause(): void {
+    if (this.state !== 'playing') return;
     this.state = 'paused';
     if (this.animationFrameId) {
       cancelAnimationFrame(this.animationFrameId);
@@ -1686,6 +1702,10 @@ export class Game {
       this.state = 'playing';
       this.lastFrameTime = 0;
       this.accumulator = 0;
+      // Network timing is stale after a pause: re-learn the host clock, drop queued inputs.
+      this.clockOffset = null;
+      this.snapBuf = [];
+      this.guestQueue = [];
       this.animationFrameId = requestAnimationFrame(this.gameLoop);
     }
   }
@@ -1706,9 +1726,13 @@ export class Game {
     this.suddenDeathInset = 0;
     this.lastWinner = null;
     this.guestQueue = [];
+    this.guestLast = { mx: 0, my: 0, shoot: false, charge: 0 };
+    this.guestRecvSeq = this.guestAckSeq = this.guestEmptyTicks = 0;
+    this.rng = mulberry32(this.seed);
     this.pendingInputs = [];
     this.recentInputs = [];
     this.snapBuf = [];
+    this.clockOffset = null;
     this.renderOffset = { x: 0, y: 0 };
     this.netBullets.clear();
     this.netPowerups.clear();
@@ -1743,6 +1767,21 @@ export class Game {
 
   public getScores() {
     return this.scores;
+  }
+
+  /** Everything the HUD shows, as plain numbers (health in %, charge 0..10), so the UI can diff cheaply. */
+  public getHud() {
+    const pct = (t: Tank) => Math.max(0, Math.min(100, Math.round((t.health / t.maxHealth) * 100)));
+    const charge = (t: Tank) => Math.round(Math.min(1, t.chargeLevel / t.chargeThreshold) * 10);
+    return {
+      p1Health: pct(this.p1), p2Health: pct(this.p2),
+      p1Reloading: this.p1.isReloading, p2Reloading: this.p2.isReloading,
+      p1Charge: this.settings.charging ? charge(this.p1) : 0,
+      p2Charge: this.settings.charging ? charge(this.p2) : 0,
+      scores: { p1: this.scores.p1, p2: this.scores.p2 },
+      elapsedSec: Math.floor(this.gameRulesSystem.getGameTime() / 1000),
+      suddenDeath: this.gameRulesSystem.getSuddenDeathState().active,
+    };
   }
 
   public getP1Health(): number {

@@ -4,6 +4,9 @@ export const Constants = {
   GAME_WIDTH: 1000,
   GAME_HEIGHT: 700,
 
+  // Input: analog stick tilt below this counts as no input (shared by host sim, guest prediction, InputManager)
+  INPUT_DEADZONE: 0.3,
+
   // Game timing
   TARGET_FPS: 60,
   SUDDEN_DEATH_TIME: 60000, // 60 seconds in ms

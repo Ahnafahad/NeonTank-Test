@@ -59,11 +59,25 @@ export function useLANMultiplayer() {
 
       server.onGuestJoined((guestId) => {
         if (serverRef.current !== server) return;
-        setState((prev) => ({ ...prev, guestId }));
+        setState((prev) => ({ ...prev, guestId, error: null }));
       });
       server.onGuestLeft(() => {
         if (serverRef.current !== server) return;
         setState((prev) => ({ ...prev, isReady: false, guestId: null, latency: 0 }));
+      });
+      server.onSignalLost((message) => {
+        if (serverRef.current !== server) return;
+        stopLatency();
+        setState((prev) => ({ ...prev, status: 'error', error: message }));
+      });
+      server.onVersionMismatch(() => {
+        if (serverRef.current !== server) return;
+        setState((prev) => ({
+          ...prev,
+          isReady: false,
+          guestId: null,
+          error: 'Your opponent is on a different version of the game. Ask them to reload the page.',
+        }));
       });
       server.onGuestReady(() => {
         if (serverRef.current !== server) return;
@@ -120,6 +134,17 @@ export function useLANMultiplayer() {
         setState((prev) => ({ ...prev, status: 'disconnected', isReady: false }));
       });
 
+      // Errors after connect (version mismatch, ...) and the host's `start` (= the match is really on)
+      client.onErrorReceived((error) => {
+        if (clientRef.current !== client) return;
+        stopLatency();
+        setState((prev) => ({ ...prev, status: 'error', error: error.message, isReady: false }));
+      });
+      client.onCtrl((msg) => {
+        if (clientRef.current !== client || msg.t !== 'start') return;
+        setState((prev) => ({ ...prev, isReady: true }));
+      });
+
       // client.connect() enforces its own timeout and rejects with a readable message
       await client.connect(roomCode);
     } catch (error) {
@@ -144,12 +169,10 @@ export function useLANMultiplayer() {
   const getClient = useCallback(() => clientRef.current, []);
 
   // Signal ready (guest tells the host it is connected and set up)
+  // The guest only counts as ready once the host's `start` arrives (see client.onCtrl above).
   const readyUp = useCallback(() => {
-    if (state.role === 'guest') {
-      clientRef.current?.sendReady();
-    }
-    setState((prev) => ({ ...prev, isReady: true }));
-  }, [state.role]);
+    clientRef.current?.sendReady();
+  }, []);
 
   // Cleanup on unmount, unless the connection was handed to the game
   const handedOffRef = useRef(false);

@@ -365,7 +365,7 @@ export class Tank {
     return bullets;
   }
 
-  hit(isHazard: boolean = false): number {
+  hit(isHazard: boolean = false, bulletDamage: number = 10): number {
     // Shield Logic
     if (this.shieldTimer > 0 && !isHazard) {
       return 0; // Block damage
@@ -373,7 +373,7 @@ export class Tank {
 
     if (this.shieldTimer > 0 && isHazard) return 0;
 
-    const damage = isHazard ? 1 : 10;
+    const damage = isHazard ? 1 : bulletDamage;
     this.health -= damage;
 
     if (this.health <= 0) this.die();

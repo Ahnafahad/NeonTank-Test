@@ -104,10 +104,13 @@ export const useSettingsStore = create<SettingsState>()(
         colorblindMode: state.colorblindMode,
       }),
       // Merge persisted state with defaults to handle new settings added in updates
-      merge: (persistedState, currentState) => ({
-        ...currentState,
-        ...(persistedState as Partial<GameSettings>),
-      }),
+      // Whitelist: only known setting keys survive (stale/foreign data in localStorage is dropped)
+      merge: (persistedState, currentState) => {
+        const saved = (persistedState && typeof persistedState === 'object' ? persistedState : {}) as Record<string, unknown>;
+        const clean: Record<string, unknown> = {};
+        for (const k of Object.keys(DEFAULT_SETTINGS)) if (k in saved) clean[k] = saved[k];
+        return { ...currentState, ...(clean as Partial<GameSettings>) };
+      },
     }
   )
 );

@@ -1,5 +1,6 @@
 // Input Manager - Unified keyboard and touch input handling
 import { Vector } from '../utils/Vector';
+import { Constants } from '../utils/Constants';
 
 export interface PlayerInput {
   movement: Vector;
@@ -29,26 +30,31 @@ export class InputManager {
     player2: false,
   };
 
+  private onKeyDown = (e: KeyboardEvent): void => {
+    this.keyboardState.set(e.code, true);
+
+    // Prevent default for game keys
+    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter'].includes(e.code)) {
+      e.preventDefault();
+    }
+  };
+  private onKeyUp = (e: KeyboardEvent): void => {
+    this.keyboardState.set(e.code, false);
+  };
+  // alt-tab / lost focus would otherwise leave keys stuck down
+  private clearKeys = (): void => {
+    this.keyboardState.clear();
+  };
+
   constructor() {
     this.initKeyboard();
   }
 
   private initKeyboard(): void {
     if (typeof window !== 'undefined') {
-      window.addEventListener('keydown', (e) => {
-        this.keyboardState.set(e.code, true);
-
-        // Prevent default for game keys
-        if (
-          ['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter'].includes(e.code)
-        ) {
-          e.preventDefault();
-        }
-      });
-
-      window.addEventListener('keyup', (e) => {
-        this.keyboardState.set(e.code, false);
-      });
+      window.addEventListener('keydown', this.onKeyDown);
+      window.addEventListener('keyup', this.onKeyUp);
+      window.addEventListener('blur', this.clearKeys);
     }
   }
 
@@ -66,7 +72,7 @@ export class InputManager {
     // Synthesize virtual key states from joystick input for Player 1 (WASD + Space)
     if (this.joystickData.player1.active) {
       const m = this.joystickData.player1.movement;
-      const threshold = 0.3; // Deadzone threshold
+      const threshold = Constants.INPUT_DEADZONE;
       state['KeyW'] = m.y < -threshold;
       state['KeyS'] = m.y > threshold;
       state['KeyA'] = m.x < -threshold;
@@ -79,7 +85,7 @@ export class InputManager {
     // Synthesize virtual key states from joystick input for Player 2 (Arrows + Enter)
     if (this.joystickData.player2.active) {
       const m = this.joystickData.player2.movement;
-      const threshold = 0.3;
+      const threshold = Constants.INPUT_DEADZONE;
       state['ArrowUp'] = m.y < -threshold;
       state['ArrowDown'] = m.y > threshold;
       state['ArrowLeft'] = m.x < -threshold;
@@ -158,9 +164,9 @@ export class InputManager {
   isMobile(): boolean {
     if (typeof window === 'undefined') return false;
 
-    return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(
-      navigator.userAgent
-    ) || ('ontouchstart' in window);
+    // pointer:coarse also catches iPadOS (which reports a desktop user agent)
+    return window.matchMedia?.('(pointer: coarse)').matches ||
+      /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
   }
 
   getOrientation(): 'portrait' | 'landscape' {
@@ -171,6 +177,11 @@ export class InputManager {
 
   // Cleanup
   destroy(): void {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', this.onKeyDown);
+      window.removeEventListener('keyup', this.onKeyUp);
+      window.removeEventListener('blur', this.clearKeys);
+    }
     this.keyboardState.clear();
     this.touchState.clear();
   }

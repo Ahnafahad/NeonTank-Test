@@ -178,9 +178,10 @@ export function useIsMobile(): boolean {
   useEffect(() => {
     const checkMobile = () => {
       if (typeof window !== 'undefined') {
+        // pointer:coarse catches iPads (desktop user agent, >= 1024 px) too
         const mobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(
           navigator.userAgent
-        ) || ('ontouchstart' in window && window.innerWidth < 1024);
+        ) || window.matchMedia('(pointer: coarse)').matches;
         setIsMobile(mobile);
       }
     };

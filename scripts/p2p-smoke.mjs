@@ -22,10 +22,10 @@ try {
   await A.goto(BASE);
   await A.getByRole('button', { name: /^Online$/ }).click();
   await A.getByRole('button', { name: /HOST/ }).click();
-  const codeEl = A.locator('.text-7xl');
+  const codeEl = A.getByTestId('room-code');
   await codeEl.waitFor({ timeout: 30_000 });
   const code = (await codeEl.textContent()).trim();
-  assert.match(code, /^\d{6}$/, `room code: ${code}`);
+  assert.match(code, /^[A-HJ-NP-Z2-9]{7}$/, `room code: ${code}`);
   console.log('room code', code);
 
   // Guest joins through the invite link on a bad network

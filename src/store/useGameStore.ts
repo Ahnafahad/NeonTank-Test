@@ -89,6 +89,7 @@ export const useGameStore = create<GameState>((set) => ({
   setPlayerControls: (playerControls) => set({ playerControls }),
 
   startGame: () => set({
+    scores: { p1: 0, p2: 0 }, // each match starts at 0-0
     currentScreen: 'playing',
     isPlaying: true,
     isPaused: false,

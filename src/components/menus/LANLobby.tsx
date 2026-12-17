@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef, useSyncExternalStore } from 'react';
 import { useLANMultiplayer } from '../../hooks/useLANMultiplayer';
 import { getNetlog, subscribeNetlog } from '../../lib/socket/netlog';
+import { ROOM_CODE_LEN, ROOM_CODE_RE, cleanRoomCode } from '../../lib/socket/roomCode';
+import { checkNetwork, describeCheck } from '../../lib/socket/netcheck';
 
 interface LANLobbyProps {
   onBack: () => void;
@@ -82,12 +84,14 @@ const ConnectionLogPanel: React.FC<ConnectionLogPanelProps> = ({ expanded, onTog
 };
 
 export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initialCode }) => {
-  const validInitial = initialCode && /^\d{6}$/.test(initialCode) ? initialCode : '';
+  const validInitial = initialCode && ROOM_CODE_RE.test(initialCode) ? initialCode : '';
   const [mode, setMode] = useState<LobbyMode>(validInitial ? 'join' : 'select');
   const [inputCode, setInputCode] = useState(validInitial);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
+  const [codeFocused, setCodeFocused] = useState(false);
+  const [check, setCheck] = useState<{ text: string; ok: boolean } | 'running' | null>(null);
   const { state, startHosting, joinGame, disconnect, getServer, getClient, readyUp, releaseConnection } = useLANMultiplayer();
   const hasCalledReadyRef = useRef(false);
   const startedRef = useRef(false);
@@ -169,7 +173,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   };
 
   const handleJoinGame = () => {
-    if (inputCode.length !== 6) return;
+    if (!ROOM_CODE_RE.test(inputCode)) return;
     resetLocal();
     connectAsGuest(inputCode);
   };
@@ -186,7 +190,16 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   };
 
   const handleCodeInput = (value: string) => {
-    setInputCode(value.replace(/\D/g, '').slice(0, 6));
+    setInputCode(cleanRoomCode(value));
+  };
+
+  const runCheck = async () => {
+    setCheck('running');
+    try {
+      setCheck(describeCheck(await checkNetwork()));
+    } catch {
+      setCheck({ text: 'Network check failed to run in this browser.', ok: false });
+    }
   };
 
   const copyInvite = async () => {
@@ -202,7 +215,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   };
 
   const failed = state.status === 'error' || state.status === 'disconnected';
-  const failedMessage = state.error || (state.status === 'disconnected' ? 'Connection lost.' : 'Something went wrong.');
+  const failedMessage = state.error || (state.status === 'disconnected' ? 'Connection lost. The host left or your network dropped.' : 'Something went wrong.');
 
   useEffect(() => {
     if (failed) setLogOpen(true);
@@ -244,6 +257,19 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
           </button>
         </div>
 
+        <div className="mb-8 flex flex-col items-center gap-2" role="status">
+          <button
+            onClick={runCheck}
+            disabled={check === 'running'}
+            className="px-5 py-2 text-sm font-bold border border-gray-600 text-gray-300 rounded-full hover:border-white hover:text-white transition-all uppercase tracking-wider disabled:opacity-50"
+          >
+            {check === 'running' ? 'Checking...' : 'Check my network'}
+          </button>
+          {check && check !== 'running' && (
+            <div className={`text-sm text-center max-w-sm ${check.ok ? 'text-green-400' : 'text-red-300'}`}>{check.text}</div>
+          )}
+        </div>
+
         <button onClick={handleBack} className="px-8 py-3 text-lg font-bold border-2 border-gray-600 text-gray-400 rounded-full hover:border-white hover:text-white transition-all uppercase tracking-wider">
           BACK TO MENU
         </button>
@@ -270,7 +296,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
           <div className={CARD}>
             <div className="mb-8 text-center">
               <div className="text-gray-400 text-lg mb-4">Room code</div>
-              <div className="text-7xl font-black text-blue-500 tracking-[0.3em] mb-4"
+              <div data-testid="room-code" className="text-5xl sm:text-6xl font-black text-blue-500 tracking-[0.15em] mb-4 break-all"
                    style={{ textShadow: '0 0 30px rgba(59, 130, 246, 0.6)' }}>
                 {state.roomCode}
               </div>
@@ -287,6 +313,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
               <div className="text-gray-400">
                 {state.guestId ? 'Opponent connected, getting ready...' : 'Waiting for opponent...'}
               </div>
+              {state.error && <div role="alert" className="mt-3 text-red-300 text-sm text-center">{state.error}</div>}
             </div>
           </div>
         )}
@@ -304,7 +331,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
 
         {failed && (
           <div className="flex flex-col items-center p-12 bg-gradient-to-br from-red-950 to-red-900 border-2 border-red-500 rounded-xl w-full max-w-md">
-            <div className="text-red-300 text-lg text-center mb-2">Failed: {failedMessage}</div>
+            <div role="alert" className="text-red-300 text-lg text-center mb-2">{failedMessage}</div>
             <button
               onClick={handleHostGame}
               className="mt-6 px-6 py-3 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg transition-all uppercase"
@@ -331,10 +358,10 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
           <div className="text-gray-400 text-lg mb-6">Enter room code</div>
 
           <div className="flex gap-2 mb-8 cursor-text" onClick={() => codeInputRef.current?.focus()}>
-            {[0, 1, 2, 3, 4, 5].map((index) => (
+            {Array.from({ length: ROOM_CODE_LEN }, (_, index) => (
               <div
                 key={index}
-                className="w-12 h-16 md:w-14 md:h-20 flex items-center justify-center text-4xl font-bold text-white bg-gray-950 border-2 border-gray-700 rounded-lg shadow-inner"
+                className={`w-10 h-14 md:w-12 md:h-16 flex items-center justify-center text-3xl font-bold text-white bg-gray-950 border-2 rounded-lg shadow-inner ${codeFocused && index === Math.min(inputCode.length, ROOM_CODE_LEN - 1) ? 'border-blue-500 shadow-[0_0_12px_rgba(59,130,246,0.6)]' : 'border-gray-700'}`}
               >
                 {inputCode[index] || ''}
               </div>
@@ -344,11 +371,17 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
           <input
             ref={codeInputRef}
             type="text"
-            inputMode="numeric"
+            inputMode="text"
+            autoCapitalize="characters"
+            autoComplete="off"
+            autoCorrect="off"
+            spellCheck={false}
             value={inputCode}
             onChange={(e) => handleCodeInput(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && handleJoinGame()}
-            maxLength={6}
+            onFocus={() => setCodeFocused(true)}
+            onBlur={() => setCodeFocused(false)}
+            maxLength={ROOM_CODE_LEN}
             autoFocus
             aria-label="Room code"
             className="absolute opacity-0 w-1 h-1"
@@ -356,7 +389,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
 
           <button
             onClick={handleJoinGame}
-            disabled={inputCode.length !== 6}
+            disabled={!ROOM_CODE_RE.test(inputCode)}
             className="px-8 py-4 text-xl font-bold bg-gradient-to-r from-blue-600 to-blue-700 text-white rounded-lg hover:shadow-[0_0_30px_rgba(59,130,246,0.5)] transition-all disabled:opacity-50 disabled:cursor-not-allowed uppercase tracking-wider"
           >
             JOIN
@@ -391,12 +424,12 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
 
       {failed && (
         <div className="flex flex-col items-center p-12 bg-gradient-to-br from-red-950 to-red-900 border-2 border-red-500 rounded-xl w-full max-w-md">
-          <div className="text-red-300 text-lg text-center mb-6">Failed: {failedMessage}</div>
+          <div role="alert" className="text-red-300 text-lg text-center mb-6">{failedMessage}</div>
           <button
             onClick={() => {
               disconnect();
               resetLocal();
-              if (inputCode.length === 6) connectAsGuest(inputCode);
+              if (ROOM_CODE_RE.test(inputCode)) connectAsGuest(inputCode);
             }}
             className="px-6 py-3 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg transition-all uppercase"
           >

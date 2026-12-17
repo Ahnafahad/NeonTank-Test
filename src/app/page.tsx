@@ -10,6 +10,9 @@ import { Game } from '@/engine/core/Game';
 import { Constants } from '@/engine/utils/Constants';
 import { Vector } from '@/engine/utils/Vector';
 import { MobileControls } from '@/components/mobile';
+import { GameHud } from '@/components/GameHud';
+import { useWakeLock } from '@/hooks/useWakeLock';
+import { ROOM_CODE_RE } from '@/lib/socket/roomCode';
 import { LANLobby } from '@/components/menus/LANLobby';
 import { OptionsMenu } from '@/components/menus/OptionsMenu';
 import {
@@ -33,16 +36,18 @@ export default function HomePage() {
 function GameContent() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
-  const animationRef = useRef<number | null>(null);
   const netRef = useRef<LANNetworkManager | null>(null);
   const searchParams = useSearchParams();
-  const joinCode = searchParams.get('join') ?? '';
+  const joinCode = (searchParams.get('join') ?? '').toUpperCase();
   const [showAIDifficultySelect, setShowAIDifficultySelect] = useState(false);
-  const [showOnlineLobby, setShowOnlineLobby] = useState(() => /^\d{6}$/.test(joinCode)); // invite link opens the lobby
+  const [showOnlineLobby, setShowOnlineLobby] = useState(() => ROOM_CODE_RE.test(joinCode)); // invite link opens the lobby
   const [aiDifficulty, setAIDifficulty] = useState<AIDifficulty>('medium');
-  const [displayScores, setDisplayScores] = useState({ p1: 0, p2: 0 });
   const [isOnlineHost, setIsOnlineHost] = useState(false);
-  const [rtt, setRtt] = useState(0);
+  // Opponent link state during an online match: dropped & redialing, or switched to another tab/app
+  const [peerStatus, setPeerStatus] = useState<'ok' | 'reconnecting' | 'away'>('ok');
+  const pauseFlags = useRef({ reconnecting: false, peerAway: false, selfAway: false });
+  // Mobile fire button state; changes rarely, so the page re-renders only when it does
+  const [fire, setFire] = useState({ p1Reloading: false, p2Reloading: false, p1Charge: 0, p2Charge: 0 });
   const [rematchWaiting, setRematchWaiting] = useState(false);
   const [peerWantsRematch, setPeerWantsRematch] = useState(false);
   const [matchNonce, setMatchNonce] = useState(0);
@@ -59,11 +64,7 @@ function GameContent() {
     goToMainMenu,
     setScreen,
     setMode,
-    updateStats,
   } = useGameStore();
-
-  // Get all settings from store
-  const settingsStore = useSettingsStore();
 
   const isMobile = useIsMobile();
   const {
@@ -75,32 +76,32 @@ function GameContent() {
     backingHeight,
   } = useResponsiveCanvas(Constants.GAME_WIDTH, Constants.GAME_HEIGHT, 6);
 
-  // Game stats polling
-  const pollGameStats = useCallback(() => {
-    if (gameRef.current && gameRef.current.state === 'playing') {
-      // Get scores from game engine (works for all modes including online)
-      const currentScores = gameRef.current.getScores();
-      setDisplayScores({ ...currentScores }); // Force new object for React comparison
-
-      if (netRef.current) setRtt(netRef.current.getRtt());
-
-      updateStats({
-        p1Health: gameRef.current.getP1Health(),
-        p2Health: gameRef.current.getP2Health(),
-        elapsedTime: gameRef.current.getGameTime(),
-        suddenDeath: gameRef.current.isSuddenDeath(),
-      });
-      animationRef.current = requestAnimationFrame(pollGameStats);
-    } else if (gameRef.current?.state === 'gameover') {
-      const p1Dead = gameRef.current.getP1Health() <= 0;
-      endGame(gameRef.current.getWinner() ?? (p1Dead ? 2 : 1));
-    }
-  }, [updateStats, endGame]);
+  // Detect the end of a match (checked ~10x/s; no per-frame React work)
+  useEffect(() => {
+    if (currentScreen !== 'playing') return;
+    const id = window.setInterval(() => {
+      const g = gameRef.current;
+      if (!g) return;
+      if (g.state === 'gameover') {
+        endGame(g.getWinner() ?? (g.getP1Health() <= 0 ? 2 : 1));
+        return;
+      }
+      const h = g.getHud();
+      setFire((prev) =>
+        prev.p1Reloading === h.p1Reloading && prev.p2Reloading === h.p2Reloading &&
+        prev.p1Charge === h.p1Charge && prev.p2Charge === h.p2Charge
+          ? prev
+          : { p1Reloading: h.p1Reloading, p2Reloading: h.p2Reloading, p1Charge: h.p1Charge, p2Charge: h.p2Charge }
+      );
+    }, 100);
+    return () => clearInterval(id);
+  }, [currentScreen, matchNonce, endGame]);
 
   // Initialize game when entering playing state
   useEffect(() => {
     if (currentScreen === 'playing' && canvasRef.current && !gameRef.current) {
-      // Get snapshot of all settings from store
+      // Snapshot of all settings (read here, not subscribed to: a settings change mid-game must not re-run this effect)
+      const settingsStore = useSettingsStore.getState();
       const gameSettings = {
         charging: settingsStore.charging,
         ammoSystem: settingsStore.ammoSystem,
@@ -172,15 +173,9 @@ function GameContent() {
       }
 
       gameRef.current.start();
-      animationRef.current = requestAnimationFrame(pollGameStats);
     }
-
-    return () => {
-      if (animationRef.current) {
-        cancelAnimationFrame(animationRef.current);
-      }
-    };
-  }, [currentScreen, mode, aiDifficulty, matchNonce, pollGameStats, settingsStore]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentScreen, mode, aiDifficulty, matchNonce]);
 
   // Keep canvas backing store synced with container size and DPR
   useEffect(() => {
@@ -197,6 +192,33 @@ function GameContent() {
     }
   }, [currentScreen, mode]);
 
+  // Pause the sim while the opponent is reconnecting / away, or this tab is in the background
+  const applyPause = useCallback(() => {
+    const f = pauseFlags.current;
+    const g = gameRef.current;
+    if (!g) return;
+    if (f.reconnecting || f.peerAway || f.selfAway) g.pause();
+    else g.resume();
+  }, []);
+  const resetPause = useCallback(() => {
+    pauseFlags.current = { reconnecting: false, peerAway: false, selfAway: false };
+    setPeerStatus('ok');
+  }, []);
+
+  // Online: tell the opponent when this tab is hidden (they pause instead of freezing), keep the screen awake
+  useWakeLock(currentScreen === 'playing');
+  useEffect(() => {
+    if (currentScreen !== 'playing' || mode !== 'lan') return;
+    const onVis = () => {
+      const away = document.visibilityState === 'hidden';
+      pauseFlags.current.selfAway = away;
+      netRef.current?.sendAway(away);
+      applyPause();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [currentScreen, mode, applyPause]);
+
   // Drop the online connection and return to the main menu
   const leaveOnline = useCallback((message?: string) => {
     destroyLANNetworkManager();
@@ -205,7 +227,7 @@ function GameContent() {
     gameRef.current = null;
     setRematchWaiting(false);
     setPeerWantsRematch(false);
-    setRtt(0);
+    resetPause();
     setShowOnlineLobby(false);
     if (message) setNotice(message);
     goToMainMenu();
@@ -215,11 +237,14 @@ function GameContent() {
     if (mode === 'lan') leaveOnline();
     else goToMainMenu();
   };
+  const leaveRef = useRef(handleLeave);
+  leaveRef.current = handleLeave;
+  const onLeaveStable = useCallback(() => leaveRef.current(), []);
 
   const handleRematch = () => {
     if (mode === 'lan' && netRef.current) {
       setRematchWaiting(true);
-      netRef.current.requestRematch(settingsStore);
+      netRef.current.requestRematch(useSettingsStore.getState());
       return;
     }
     if (gameRef.current) {
@@ -263,8 +288,15 @@ function GameContent() {
         startGame();
       },
       onRematch: () => setPeerWantsRematch(true),
+      onPeerStatus: (status) => {
+        pauseFlags.current.reconnecting = status === 'reconnecting';
+        pauseFlags.current.peerAway = status === 'away';
+        setPeerStatus(status);
+        applyPause();
+      },
       onConnectionLost: () => leaveOnline('Opponent disconnected.'),
     });
+    resetPause();
     setIsOnlineHost(isHost);
     setShowOnlineLobby(false);
     setMode('lan');
@@ -276,13 +308,6 @@ function GameContent() {
     setShowAIDifficultySelect(false);
     setMode('ai');
     startGame();
-  };
-
-  // Format time display
-  const formatTime = (ms: number) => {
-    const minutes = Math.floor(ms / 60000);
-    const seconds = Math.floor((ms % 60000) / 1000);
-    return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
   };
 
   // Main Menu Screen
@@ -459,55 +484,30 @@ function GameContent() {
   const p2InputPlayer = mode === 'lan' && !isOnlineHost ? 1 : 2;
 
   return (
-    <div className="h-dvh w-screen bg-[#050505] flex flex-col overflow-hidden">
-      {/* HUD */}
-      <div
-        className="w-full px-3 md:px-4 py-1 md:py-2 flex justify-between items-center shrink-0"
-        style={{ height: isMobile ? '56px' : '80px' }}
-      >
-        <div className="text-left">
-          <div className="text-[#ff0055] font-bold text-xs md:text-sm mb-0.5 md:mb-1">
-            {mode === 'lan' ? (isOnlineHost ? 'YOU' : 'OPPONENT') : 'PLAYER 1'}
+    <div className="h-dvh w-screen bg-[#050505] flex flex-col overflow-hidden relative">
+      {mode === 'lan' && peerStatus !== 'ok' && (
+        <div
+          role="status"
+          className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-black/75 text-center p-6"
+        >
+          <div className="w-10 h-10 border-4 border-gray-700 border-t-[#00ffff] rounded-full animate-spin mb-4" />
+          <div className="text-2xl font-bold text-white uppercase tracking-wider">
+            {peerStatus === 'reconnecting' ? 'Opponent reconnecting...' : 'Opponent switched away...'}
           </div>
-          <div className="w-28 md:w-48 h-3 md:h-4 bg-black border border-[#ff0055] rounded overflow-hidden">
-            <div
-              className="h-full bg-gradient-to-r from-[#88002d] to-[#ff0055] transition-all duration-200"
-              style={{ width: `${currentStats.p1Health}%` }}
-            />
+          <div className="text-gray-400 mt-2 text-sm">
+            {peerStatus === 'reconnecting' ? 'The match is paused. They have a few seconds to come back.' : 'The match is paused until they return.'}
           </div>
         </div>
-
-        <div className="text-center leading-tight">
-          <div className="text-xl md:text-2xl font-bold">
-            <span className="text-[#ff0055]">{displayScores.p1}</span>
-            <span className="text-white mx-2">-</span>
-            <span className="text-[#00ffff]">{displayScores.p2}</span>
-          </div>
-          <div className={`text-xs md:text-sm ${currentStats.suddenDeath ? 'text-red-500 animate-pulse font-bold' : 'text-gray-400'}`}>
-            {currentStats.suddenDeath ? 'SUDDEN DEATH!' : `Time: ${formatTime(currentStats.elapsedTime)}`}
-          </div>
-          <div className="text-[11px] md:text-xs text-gray-500 flex items-center justify-center gap-3">
-            {mode === 'lan' && <span>Ping: {rtt} ms</span>}
-            <button onClick={handleLeave} className="hover:text-white transition-colors uppercase">Leave</button>
-          </div>
-        </div>
-
-        <div className="text-right">
-          <div className="text-[#00ffff] font-bold text-xs md:text-sm mb-0.5 md:mb-1">
-            {mode === 'ai'
-              ? `CPU (${aiDifficulty.charAt(0).toUpperCase()})`
-              : mode === 'lan'
-                ? (isOnlineHost ? 'OPPONENT' : 'YOU')
-                : 'PLAYER 2'}
-          </div>
-          <div className="w-28 md:w-48 h-3 md:h-4 bg-black border border-[#00ffff] rounded overflow-hidden">
-            <div
-              className="h-full bg-gradient-to-r from-[#008888] to-[#00ffff] transition-all duration-200"
-              style={{ width: `${currentStats.p2Health}%` }}
-            />
-          </div>
-        </div>
-      </div>
+      )}
+      <GameHud
+        gameRef={gameRef}
+        netRef={netRef}
+        mode={mode}
+        isOnlineHost={isOnlineHost}
+        aiDifficulty={aiDifficulty}
+        isMobile={isMobile}
+        onLeave={onLeaveStable}
+      />
 
       {/* Game Canvas + Mobile Controls */}
       <MobileControls
@@ -535,10 +535,10 @@ function GameContent() {
         onP2ShootEnd={() => {
           gameRef.current?.getInputManager().setShootButton(p2InputPlayer, false);
         }}
-        p1Reloading={false}
-        p2Reloading={false}
-        p1ChargeLevel={0}
-        p2ChargeLevel={0}
+        p1Reloading={fire.p1Reloading}
+        p2Reloading={fire.p2Reloading}
+        p1ChargeLevel={fire.p1Charge / 10}
+        p2ChargeLevel={fire.p2Charge / 10}
         isOnlineMode={mode === 'lan'}
         singlePlayer={mode !== 'local'}
         localPlayer={mode === 'lan' && !isOnlineHost ? 2 : 1}

@@ -1,7 +1,7 @@
 import assert from 'node:assert';
 import {
   encodeSnapshot, decodeSnapshot, encodeInputs, decodeInputs, msgType,
-  MSG_SNAPSHOT, MSG_INPUT, type NetSnapshot, type NetTank,
+  MSG_SNAPSHOT, MSG_INPUT, PROTOCOL_VERSION, MAX_BULLETS, type NetSnapshot, type NetTank,
 } from '../src/engine/multiplayer/netcodec';
 import { mulberry32 } from '../src/engine/utils/seededRandom';
 
@@ -53,6 +53,27 @@ di.inputs.forEach((x, i) => {
   assert.equal(x.shoot, inputs[i].shoot); near(x.charge, 0.3, 1 / 255);
 });
 assert.equal(decodeInputs(encodeInputs(1, [...inputs, ...inputs])).inputs.length, 4, 'caps at 4');
+
+// Version byte + malformed-input rejection
+assert.equal(new DataView(buf).getUint8(1), PROTOCOL_VERSION);
+const wrongVer = buf.slice(0); new DataView(wrongVer).setUint8(1, PROTOCOL_VERSION + 1);
+assert.throws(() => msgType(wrongVer), /version/);
+assert.throws(() => decodeSnapshot(wrongVer), /version/);
+assert.throws(() => decodeSnapshot(buf.slice(0, buf.byteLength - 1)), 'truncated snapshot');
+assert.throws(() => decodeSnapshot(new Uint8Array([...new Uint8Array(buf), 0]).buffer), /length/, 'trailing bytes');
+assert.throws(() => decodeSnapshot(new ArrayBuffer(0)), 'empty');
+assert.throws(() => decodeSnapshot(ib), /not a snapshot/);
+assert.throws(() => decodeInputs(buf), /not an input/);
+assert.throws(() => decodeInputs(ib.slice(0, ib.byteLength - 2)), /length/);
+const nanBuf = buf.slice(0); new DataView(nanBuf).setFloat32(14, NaN, true); // tank 0 x
+assert.throws(() => decodeSnapshot(nanBuf), /bad tank/);
+const badCount = buf.slice(0); new DataView(badCount).setUint16(14 + 2 * 25, 65535, true); // bullet count
+assert.throws(() => decodeSnapshot(badCount), /too many/);
+// Encoder never emits NaN and caps counts
+const nanSnap = { ...snap, tanks: [tank(NaN, true), tank(1, true)] as NetSnapshot['tanks'] };
+assert.equal(decodeSnapshot(encodeSnapshot(nanSnap)).tanks[0].x, 0);
+const many = { ...snap, bullets: Array.from({ length: 5000 }, (_, i) => ({ id: i, x: 1, y: 1, vx: 1, vy: 1, owner: 0 })) };
+assert.equal(decodeSnapshot(encodeSnapshot(many)).bullets.length, MAX_BULLETS);
 
 const r1 = mulberry32(42), r2 = mulberry32(42);
 for (let i = 0; i < 1000; i++) { const v = r1(); assert.equal(v, r2()); assert.ok(v >= 0 && v < 1); }

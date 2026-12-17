@@ -51,9 +51,8 @@ function appendEntry(stage: string, detail?: unknown): void {
 function emitHeader(): void {
   hasHeader = true;
   t0 = nowMs();
-  const hasTurn = Boolean(process.env.NEXT_PUBLIC_TURN_URL);
   if (typeof navigator === 'undefined') {
-    appendEntry('env', `ua=ssr online=unknown turn=${hasTurn ? 'yes' : 'no'}`);
+    appendEntry('env', 'ua=ssr online=unknown');
     return;
   }
   const nav = navigator as Navigator & { connection?: NetworkInfoLike };
@@ -62,7 +61,7 @@ function emitHeader(): void {
     : 'n/a';
   appendEntry(
     'env',
-    `ua=${nav.userAgent} online=${String(nav.onLine)} conn=${conn} turn=${hasTurn ? 'yes' : 'no'}`
+    `ua=${nav.userAgent} online=${String(nav.onLine)} conn=${conn}`
   );
 }
 
@@ -92,4 +91,14 @@ export function subscribeNetlog(listener: () => void): () => void {
   return () => {
     listeners.delete(listener);
   };
+}
+
+// Connection route of the live link: 'relay' (TURN), 'srflx'/'host' (direct). Types only, never addresses.
+export type Route = 'relay' | 'srflx' | 'host' | null;
+let route: Route = null;
+export function setRoute(r: Route): void {
+  route = r;
+}
+export function getRoute(): Route {
+  return route;
 }

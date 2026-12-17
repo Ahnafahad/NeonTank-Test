@@ -2,7 +2,8 @@
 export interface LagConfig { lag: number; jitter: number; loss: number }
 
 export function readLagConfig(): LagConfig | null {
-  if (typeof window === 'undefined') return null;
+  // Dev builds only: a crafted invite link must not be able to sabotage a guest in production.
+  if (typeof window === 'undefined' || process.env.NODE_ENV === 'production') return null;
   const q = new URLSearchParams(window.location.search);
   if (!q.has('lag') && !q.has('jitter') && !q.has('loss')) return null;
   return {

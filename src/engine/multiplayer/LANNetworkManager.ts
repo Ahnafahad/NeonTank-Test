@@ -1,5 +1,6 @@
 import { LocalMultiplayerServer, type CtrlMsg } from '../../lib/socket/localServer';
 import { LocalMultiplayerClient } from '../../lib/socket/localClient';
+import { netlog, getRoute, type Route } from '../../lib/socket/netlog';
 import type { MatchConfig } from './matchConfig';
 import {
   MSG_INPUT,
@@ -21,6 +22,8 @@ export interface LANNetworkCallbacks {
   onStart?: (cfg: MatchConfig) => void; // a (re)match is starting
   onRematch?: () => void; // opponent asked for a rematch
   onConnectionLost?: () => void;
+  /** The opponent's link state: dropped and redialing, or switched away / back (backgrounded tab). */
+  onPeerStatus?: (status: 'reconnecting' | 'ok' | 'away') => void;
 }
 
 /**
@@ -37,6 +40,7 @@ export class LANNetworkManager {
   private wantRematch = false;
   private peerWantsRematch = false;
   private hostSettings: object = {};
+  private decodeErrors = 0;
 
   constructor(role: LANRole, serverOrClient: LocalMultiplayerServer | LocalMultiplayerClient) {
     this.role = role;
@@ -47,11 +51,15 @@ export class LANNetworkManager {
       serverOrClient.onFastData((buf) => this.onFast(buf));
       serverOrClient.onCtrl((msg) => this.onCtrl(msg));
       serverOrClient.onGuestLeft(() => this.callbacks.onConnectionLost?.());
+      serverOrClient.onGuestLost(() => this.callbacks.onPeerStatus?.('reconnecting'));
+      serverOrClient.onGuestResumed(() => this.callbacks.onPeerStatus?.('ok'));
     } else if (role === 'guest' && serverOrClient instanceof LocalMultiplayerClient) {
       this.client = serverOrClient;
       serverOrClient.onFastData((buf) => this.onFast(buf));
       serverOrClient.onCtrl((msg) => this.onCtrl(msg));
       serverOrClient.onDisconnect(() => this.callbacks.onConnectionLost?.());
+      serverOrClient.onReconnectStart(() => this.callbacks.onPeerStatus?.('reconnecting'));
+      serverOrClient.onReconnectDone(() => this.callbacks.onPeerStatus?.('ok'));
     } else {
       throw new Error('[LANNetworkManager] Invalid role/server/client combination');
     }
@@ -66,8 +74,12 @@ export class LANNetworkManager {
       } else if (type === MSG_SNAPSHOT && this.client) {
         this.callbacks.onSnapshot?.(decodeSnapshot(buf));
       }
-    } catch {
-      // Malformed or truncated packet from the peer: drop it.
+    } catch (e) {
+      // Malformed, truncated or wrong-version packet from the peer: drop it, but count it.
+      this.decodeErrors++;
+      if (this.decodeErrors === 1 || this.decodeErrors % 100 === 0) {
+        netlog('net.decode.error', `count=${this.decodeErrors} ${e instanceof Error ? e.message : ''}`);
+      }
     }
   }
 
@@ -76,6 +88,9 @@ export class LANNetworkManager {
       case 'start':
         this.wantRematch = this.peerWantsRematch = false;
         this.callbacks.onStart?.({ seed: msg.seed, settings: msg.settings });
+        break;
+      case 'away':
+        this.callbacks.onPeerStatus?.(msg.away ? 'away' : 'ok');
         break;
       case 'gameover':
         this.callbacks.onGameOver?.(msg.winner, msg.scores);
@@ -123,7 +138,17 @@ export class LANNetworkManager {
     this.server?.sendFast(buf);
   }
 
+  /** This tab went to the background (or came back): tell the opponent so they pause instead of freezing. */
+  public sendAway(away: boolean): void {
+    (this.server ?? this.client)?.sendCtrl({ t: 'away', away });
+  }
+
+  public getRoute(): Route {
+    return getRoute();
+  }
+
   public sendGameOver(winner: 1 | 2, scores: { p1: number; p2: number }): void {
+    this.server?.matchEnded();
     this.server?.sendCtrl({ t: 'gameover', winner, scores });
   }
 
