@@ -541,6 +541,8 @@ function initializeGameEntities(session: GameSession): void {
       left: 'KeyA',
       right: 'KeyD',
       shoot: 'Space',
+      dash: 'ShiftLeft',
+      mine: 'KeyE',
     };
 
     const x = player.tankId === 1 ? 100 : 900;
@@ -620,7 +622,7 @@ function serializeTank(tank: Tank): SerializedTank {
     reloadProgress: tank.isReloading ? (tank.reloadTimer / tank.reloadDuration) : 0,
     chargeLevel: tank.chargeLevel,
     isCharging: tank.isCharging,
-    currentWeapon: tank.currentWeapon,
+    currentWeapon: tank.currentWeapon as 'NORMAL' | 'CHARGE' | 'SHOTGUN' | 'LASER',
     speedTimer: tank.speedTimer,
     shieldTimer: tank.shieldTimer,
     weaponTimer: tank.weaponTimer,
@@ -1025,10 +1027,8 @@ function processGameTick(sessionId: string): void {
               session.crates,
               session.hazards,
               otherTank,
-              session.suddenDeathActive,
-              session.suddenDeathInset,
-              gameSettings,
-              1.0 // deltaMultiplier
+              session.suddenDeathActive ? 1000 - session.suddenDeathInset : null,
+              gameSettings
             );
 
             // Store lag compensation metadata for new bullets

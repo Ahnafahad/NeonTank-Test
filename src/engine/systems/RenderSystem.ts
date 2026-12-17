@@ -6,6 +6,8 @@ import type { PowerUp } from '../entities/PowerUp';
 import type { Wall } from '../entities/Wall';
 import type { Hazard } from '../entities/Hazard';
 import type { Particle } from '../entities/Particle';
+import type { Mine } from '../entities/Mine';
+import { drawPad, type Pad, type SweepLaser } from '../entities/MapGadgets';
 
 export interface RenderableEntities {
   tanks: [Tank, Tank];
@@ -15,11 +17,16 @@ export interface RenderableEntities {
   crates: Wall[];
   hazards: Hazard[];
   particles: Particle[];
+  mines: Mine[];
+  pads: Pad[];
+  lasers: SweepLaser[];
+  time: number; // match clock in seconds (drives the lasers)
 }
 
 export interface SuddenDeathRenderState {
   active: boolean;
-  inset: number;
+  radius: number;
+  warn: boolean;
 }
 
 export interface GameScores {
@@ -50,6 +57,10 @@ export class RenderSystem {
       h.draw(ctx);
     }
 
+    for (const p of entities.pads) drawPad(ctx, p, '#b266ff');
+    for (const l of entities.lasers) l.draw(ctx, entities.time, Constants.GAME_WIDTH, Constants.GAME_HEIGHT);
+    for (const m of entities.mines) m.draw(ctx);
+
     // Draw Map
     for (const w of entities.walls) {
       w.draw(ctx);
@@ -78,8 +89,8 @@ export class RenderSystem {
     }
 
     // Draw Sudden Death Walls
-    if (suddenDeath.active) {
-      this.drawSuddenDeathWalls(ctx, suddenDeath.inset);
+    if (suddenDeath.active || suddenDeath.warn) {
+      this.drawRing(ctx, suddenDeath.radius, suddenDeath.warn);
     }
 
     // Draw Round Winner Overlay
@@ -109,33 +120,27 @@ export class RenderSystem {
     ctx.stroke();
   }
 
-  /**
-   * Draw sudden death walls (shrinking safe zone)
-   */
-  private drawSuddenDeathWalls(ctx: CanvasRenderingContext2D, inset: number): void {
-    ctx.fillStyle = 'rgba(255, 0, 0, 0.2)';
-
-    // Top wall
-    ctx.fillRect(0, 0, Constants.GAME_WIDTH, inset);
-
-    // Bottom wall
-    ctx.fillRect(0, Constants.GAME_HEIGHT - inset, Constants.GAME_WIDTH, inset);
-
-    // Left wall
-    ctx.fillRect(0, 0, inset, Constants.GAME_HEIGHT);
-
-    // Right wall
-    ctx.fillRect(Constants.GAME_WIDTH - inset, 0, inset, Constants.GAME_HEIGHT);
-
-    // Draw border
+  /** Shrinking safe circle: everything outside is red; blinks as a warning just before it starts. */
+  private drawRing(ctx: CanvasRenderingContext2D, radius: number, warn: boolean): void {
+    const cx = Constants.GAME_WIDTH / 2;
+    const cy = Constants.GAME_HEIGHT / 2;
+    ctx.save();
+    if (!warn) {
+      ctx.fillStyle = 'rgba(255, 0, 0, 0.2)';
+      ctx.beginPath();
+      ctx.rect(0, 0, Constants.GAME_WIDTH, Constants.GAME_HEIGHT);
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2, true); // hole
+      ctx.fill('evenodd');
+    }
     ctx.strokeStyle = '#ff0000';
+    ctx.globalAlpha = warn ? 0.4 + 0.4 * Math.sin(Date.now() / 100) : 1;
     ctx.lineWidth = 2;
-    ctx.strokeRect(
-      inset,
-      inset,
-      Constants.GAME_WIDTH - inset * 2,
-      Constants.GAME_HEIGHT - inset * 2
-    );
+    ctx.shadowBlur = 12;
+    ctx.shadowColor = '#ff0000';
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
   }
 
   /**

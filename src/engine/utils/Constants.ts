@@ -1,4 +1,6 @@
-// Game constants (extracted from HTML)
+// Game constants (extracted from HTML). Combat numbers come from the balance table in Balance.ts.
+import { BALANCE } from './Balance';
+
 export const Constants = {
   // Canvas dimensions
   GAME_WIDTH: 1000,
@@ -9,7 +11,7 @@ export const Constants = {
 
   // Game timing
   TARGET_FPS: 60,
-  SUDDEN_DEATH_TIME: 60000, // 60 seconds in ms
+  SUDDEN_DEATH_TIME: BALANCE.ring.startMs, // ms until the ring starts closing
 
   // Tank properties
   TANK_SIZE: 30,
@@ -19,37 +21,37 @@ export const Constants = {
   TANK_RECOIL_DISTANCE: 2,
 
   // Ammo system
-  MAX_AMMO: 5,
-  RELOAD_DURATION: 90, // frames
-  SHOOT_COOLDOWN: 15, // frames
+  MAX_AMMO: BALANCE.maxAmmo,
+  RELOAD_DURATION: BALANCE.reloadFrames, // frames
+  SHOOT_COOLDOWN: BALANCE.shootCooldown, // frames
 
   // Charging
-  CHARGE_THRESHOLD: 30, // frames to full charge
-  CHARGE_AMMO_COST: 2,
-  CHARGE_DAMAGE: 30,
+  CHARGE_THRESHOLD: BALANCE.charge.frames, // frames to full charge
+  CHARGE_AMMO_COST: BALANCE.charge.ammoCost,
+  CHARGE_DAMAGE: BALANCE.bullet.CHARGE.damage,
 
   // Bullet properties
-  BULLET_SPEED: 7,
-  BULLET_RADIUS: 4,
-  BULLET_DAMAGE: 10,
+  BULLET_SPEED: BALANCE.bullet.NORMAL.speed,
+  BULLET_RADIUS: BALANCE.bullet.NORMAL.radius,
+  BULLET_DAMAGE: BALANCE.bullet.NORMAL.damage,
   BULLET_MAX_BOUNCES: 1,
-  CHARGE_BULLET_RADIUS: 8,
-  CHARGE_BULLET_SPEED: 9,
-  LASER_SPEED: 12,
-  LASER_DAMAGE: 15,
-  SHOTGUN_DAMAGE: 8,
+  CHARGE_BULLET_RADIUS: BALANCE.bullet.CHARGE.radius,
+  CHARGE_BULLET_SPEED: BALANCE.bullet.CHARGE.speed,
+  LASER_SPEED: BALANCE.bullet.LASER.speed,
+  LASER_DAMAGE: BALANCE.bullet.LASER.damage,
+  SHOTGUN_DAMAGE: BALANCE.bullet.SHOTGUN.damage,
 
   // Power-ups
   POWERUP_RADIUS: 12,
   POWERUP_SPAWN_INTERVAL: 5000, // ms
   POWERUP_MAX_COUNT: 3,
-  POWERUP_DURATION: 600, // frames (10 seconds at 60fps)
+  POWERUP_DURATION: BALANCE.powerupFrames, // frames (10 seconds at 60fps)
 
   // Map
   WALL_HEALTH: 40,
 
-  // Sudden Death
-  SUDDEN_DEATH_INSET_SPEED: 0.2, // pixels per frame
+  // Legacy (server.ts only; the live ring is time-derived, see GameRulesSystem)
+  SUDDEN_DEATH_INSET_SPEED: 0.2,
 
   // Hazards
   RADIATION_DAMAGE_CHANCE: 0.1,

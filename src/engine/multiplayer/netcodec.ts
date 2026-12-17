@@ -1,27 +1,35 @@
 // Compact little-endian binary messages for the 'fast' (unreliable) DataChannel.
-export interface NetInput { mx: number; my: number; shoot: boolean; charge: number }
+// aim: explicit aim angle in radians (twin-stick / touch assist) or null = face the movement direction
+export interface NetInput { mx: number; my: number; shoot: boolean; charge: number; dash: boolean; mine: boolean; aim: number | null }
 export interface NetTank {
   x: number; y: number; rot: number; vx: number; vy: number;
   health: number; ammo: number; charge: number;
-  alive: boolean; shield: boolean; speed: boolean; rapid: boolean; reloading: boolean;
+  alive: boolean; shield: boolean; speed: boolean; reloading: boolean;
+  weapon: number; // 0 NORMAL, 1 SHOTGUN, 2 LASER, 3 SPREAD
+  bounce: boolean; cloak: boolean; protect: boolean; // Bounce+ active, cloaked, spawn-protected
+  mines: number; // mines carried, 0..3
+  dash: number; // dash cooldown counter in frames (0 = ready)
 }
-export interface NetBullet { id: number; x: number; y: number; vx: number; vy: number; owner: number }
-export interface NetPowerUp { id: number; type: number; x: number; y: number }
+// type: 0 NORMAL, 1 CHARGE, 2 SHOTGUN, 3 LASER
+export interface NetBullet { id: number; x: number; y: number; vx: number; vy: number; owner: number; type: number }
+export interface NetPowerUp { id: number; type: number; x: number; y: number; tele: boolean } // tele: spawn telegraph, not collectable yet
+export interface NetMine { id: number; x: number; y: number; owner: number; armed: boolean }
 export interface NetCrate { index: number; hp: number }
 export interface NetSnapshot {
   tick: number; ack: number; score1: number; score2: number; timeLeft: number;
-  tanks: [NetTank, NetTank]; bullets: NetBullet[]; powerups: NetPowerUp[]; crates: NetCrate[];
+  tanks: [NetTank, NetTank]; bullets: NetBullet[]; powerups: NetPowerUp[]; mines: NetMine[]; crates: NetCrate[];
 }
 
 export const MSG_SNAPSHOT = 1;
 export const MSG_INPUT = 2;
 // Bump on ANY wire-format or gameplay-protocol change. Byte 1 of every binary message, and
 // `ver` in ctrl ready/start, so an old tab against a new deploy gets "Reload to update".
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 // Hard caps keep the worst-case snapshot well inside the scratch buffer (~11 KB) and bound decode loops.
 export const MAX_BULLETS = 256;
 export const MAX_POWERUPS = 32;
+export const MAX_MINES = 16;
 export const MAX_CRATES = 1024;
 
 // One shared scratch buffer: encode writes here, then returns a right-sized copy.
@@ -36,6 +44,12 @@ export function msgType(buf: ArrayBuffer): number {
   if (v.getUint8(1) !== PROTOCOL_VERSION) throw new Error(`protocol version ${v.getUint8(1)} != ${PROTOCOL_VERSION}`);
   return v.getUint8(0);
 }
+
+const INPUT_BYTES = 5;
+// Aim angle -> 1..255 (0 = none), ~1.4 degree steps
+const encodeAim = (a: number | null) =>
+  a === null || !Number.isFinite(a) ? 0 : 1 + Math.round((((a % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI) * 254) % 255;
+const decodeAim = (q: number) => (q === 0 ? null : ((q - 1) / 254) * 2 * Math.PI);
 
 const num = (v: number) => (Number.isFinite(v) ? v : 0);
 const finite = (...n: number[]) => n.every(Number.isFinite);
@@ -58,7 +72,9 @@ export function encodeSnapshot(s: NetSnapshot): ArrayBuffer {
     w.setInt16(o, Math.round(t.health), LE); o += 2;
     w.setUint8(o, clamp(Math.round(t.ammo), 0, 255)); o += 1;
     w.setUint8(o, Math.round(clamp(t.charge, 0, 1) * 255)); o += 1;
-    w.setUint8(o, (+t.alive) | (+t.shield << 1) | (+t.speed << 2) | (+t.rapid << 3) | (+t.reloading << 4)); o += 1;
+    w.setUint16(o, (+t.alive) | (+t.shield << 1) | (+t.speed << 2) | (+t.reloading << 3) | ((t.weapon & 3) << 4)
+      | (+t.bounce << 6) | (+t.cloak << 7) | (+t.protect << 8) | ((t.mines & 3) << 9), LE); o += 2;
+    w.setUint8(o, clamp(Math.round(t.dash), 0, 255)); o += 1;
   }
   const bullets = s.bullets.length > MAX_BULLETS ? s.bullets.slice(0, MAX_BULLETS) : s.bullets;
   w.setUint16(o, bullets.length, LE); o += 2;
@@ -68,15 +84,23 @@ export function encodeSnapshot(s: NetSnapshot): ArrayBuffer {
     w.setFloat32(o, b.y, LE); o += 4;
     w.setFloat32(o, b.vx, LE); o += 4;
     w.setFloat32(o, b.vy, LE); o += 4;
-    w.setUint8(o, b.owner); o += 1;
+    w.setUint8(o, (b.owner & 1) | ((b.type & 3) << 1)); o += 1;
   }
   const powerups = s.powerups.length > MAX_POWERUPS ? s.powerups.slice(0, MAX_POWERUPS) : s.powerups;
   w.setUint8(o, powerups.length); o += 1;
   for (const p of powerups) {
     w.setUint16(o, p.id & 0xffff, LE); o += 2;
-    w.setUint8(o, p.type); o += 1;
+    w.setUint8(o, (p.type & 0x7f) | (p.tele ? 0x80 : 0)); o += 1;
     w.setFloat32(o, p.x, LE); o += 4;
     w.setFloat32(o, p.y, LE); o += 4;
+  }
+  const mines = s.mines.length > MAX_MINES ? s.mines.slice(0, MAX_MINES) : s.mines;
+  w.setUint8(o, mines.length); o += 1;
+  for (const m of mines) {
+    w.setUint16(o, m.id & 0xffff, LE); o += 2;
+    w.setUint16(o, clamp(Math.round(m.x), 0, 0xffff), LE); o += 2;
+    w.setUint16(o, clamp(Math.round(m.y), 0, 0xffff), LE); o += 2;
+    w.setUint8(o, (m.owner & 1) | (+m.armed << 1)); o += 1;
   }
   const crates = s.crates.length > MAX_CRATES ? s.crates.slice(0, MAX_CRATES) : s.crates;
   w.setUint16(o, crates.length, LE); o += 2;
@@ -106,11 +130,13 @@ export function decodeSnapshot(buf: ArrayBuffer): NetSnapshot {
     const health = r.getInt16(o, LE); o += 2;
     const ammo = r.getUint8(o); o += 1;
     const charge = r.getUint8(o) / 255; o += 1;
-    const f = r.getUint8(o); o += 1;
+    const f = r.getUint16(o, LE); o += 2;
+    const dash = r.getUint8(o); o += 1;
     if (!finite(x, y, rot, vx, vy)) throw new Error('bad tank');
     return {
       x, y, rot, vx, vy, health, ammo, charge,
-      alive: !!(f & 1), shield: !!(f & 2), speed: !!(f & 4), rapid: !!(f & 8), reloading: !!(f & 16),
+      alive: !!(f & 1), shield: !!(f & 2), speed: !!(f & 4), reloading: !!(f & 8),
+      weapon: (f >> 4) & 3, bounce: !!(f & 64), cloak: !!(f & 128), protect: !!(f & 256), mines: (f >> 9) & 3, dash,
     };
   };
   const tanks: [NetTank, NetTank] = [readTank(), readTank()];
@@ -125,18 +151,28 @@ export function decodeSnapshot(buf: ArrayBuffer): NetSnapshot {
     const vy = r.getFloat32(o, LE); o += 4;
     const owner = r.getUint8(o); o += 1;
     if (!finite(x, y, vx, vy)) throw new Error('bad bullet');
-    bullets[i] = { id, x, y, vx, vy, owner: owner & 1 };
+    bullets[i] = { id, x, y, vx, vy, owner: owner & 1, type: (owner >> 1) & 3 };
   }
   const np = r.getUint8(o); o += 1;
   if (np > MAX_POWERUPS) throw new Error('too many powerups');
   const powerups: NetPowerUp[] = new Array(np);
   for (let i = 0; i < powerups.length; i++) {
     const id = r.getUint16(o, LE); o += 2;
-    const type = r.getUint8(o); o += 1;
+    const tb = r.getUint8(o); o += 1;
     const x = r.getFloat32(o, LE); o += 4;
     const y = r.getFloat32(o, LE); o += 4;
     if (!finite(x, y)) throw new Error('bad powerup');
-    powerups[i] = { id, type, x, y };
+    powerups[i] = { id, type: tb & 0x7f, x, y, tele: !!(tb & 0x80) };
+  }
+  const nm = r.getUint8(o); o += 1;
+  if (nm > MAX_MINES) throw new Error('too many mines');
+  const mines: NetMine[] = new Array(nm);
+  for (let i = 0; i < nm; i++) {
+    const id = r.getUint16(o, LE); o += 2;
+    const x = r.getUint16(o, LE); o += 2;
+    const y = r.getUint16(o, LE); o += 2;
+    const f = r.getUint8(o); o += 1;
+    mines[i] = { id, x, y, owner: f & 1, armed: !!(f & 2) };
   }
   const nc = r.getUint16(o, LE); o += 2;
   if (nc > MAX_CRATES) throw new Error('too many crates');
@@ -148,7 +184,7 @@ export function decodeSnapshot(buf: ArrayBuffer): NetSnapshot {
   }
   if (o !== buf.byteLength) throw new Error('length mismatch');
   if (!finite(timeLeft)) throw new Error('bad time');
-  return { tick, ack, score1, score2, timeLeft, tanks, bullets, powerups, crates };
+  return { tick, ack, score1, score2, timeLeft, tanks, bullets, powerups, mines, crates };
 }
 
 export function encodeInputs(latestSeq: number, inputs: NetInput[]): ArrayBuffer {
@@ -163,8 +199,9 @@ export function encodeInputs(latestSeq: number, inputs: NetInput[]): ArrayBuffer
     const inp = inputs[i];
     w.setInt8(o, Math.round(clamp(inp.mx || 0, -1, 1) * 127)); o += 1;
     w.setInt8(o, Math.round(clamp(inp.my || 0, -1, 1) * 127)); o += 1;
-    w.setUint8(o, inp.shoot ? 1 : 0); o += 1;
+    w.setUint8(o, (inp.shoot ? 1 : 0) | (inp.dash ? 2 : 0) | (inp.mine ? 4 : 0)); o += 1;
     w.setUint8(o, Math.round(clamp(inp.charge || 0, 0, 1) * 255)); o += 1;
+    w.setUint8(o, encodeAim(inp.aim)); o += 1;
   }
   return scratch.slice(0, o);
 }
@@ -174,7 +211,7 @@ export function decodeInputs(buf: ArrayBuffer): { latestSeq: number; inputs: Net
   const r = new DataView(buf);
   const latestSeq = r.getUint16(2, LE);
   const n = r.getUint8(4);
-  if (n > 4 || buf.byteLength !== 5 + n * 4) throw new Error('bad input length');
+  if (n > 4 || buf.byteLength !== 5 + n * INPUT_BYTES) throw new Error('bad input length');
   const inputs: NetInput[] = new Array(n);
   let o = 5;
   for (let i = 0; i < n; i++) {
@@ -182,9 +219,12 @@ export function decodeInputs(buf: ArrayBuffer): { latestSeq: number; inputs: Net
       mx: r.getInt8(o) / 127,
       my: r.getInt8(o + 1) / 127,
       shoot: (r.getUint8(o + 2) & 1) === 1,
+      dash: (r.getUint8(o + 2) & 2) === 2,
+      mine: (r.getUint8(o + 2) & 4) === 4,
       charge: r.getUint8(o + 3) / 255,
+      aim: decodeAim(r.getUint8(o + 4)),
     };
-    o += 4;
+    o += INPUT_BYTES;
   }
   return { latestSeq, inputs };
 }

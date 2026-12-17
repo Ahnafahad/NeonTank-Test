@@ -1,9 +1,15 @@
 // Main Game orchestrator (extracted from HTML game loop)
 import { Logger } from '@/lib/logging/Logger';
 import { Constants } from '../utils/Constants';
-import { Tank, TankControls } from '../entities/Tank';
-import { Bullet } from '../entities/Bullet';
-import { PowerUp, PowerUpType } from '../entities/PowerUp';
+import { Tank, TankControls, type WeaponType } from '../entities/Tank';
+import { Bullet, type BulletType } from '../entities/Bullet';
+import { PowerUp, POWERUP_TYPES } from '../entities/PowerUp';
+import { Mine } from '../entities/Mine';
+import { SweepLaser, type Pad } from '../entities/MapGadgets';
+import { MapGenerator, chooseSpawns } from '../map/MapGenerator';
+import type { MapVariant } from '../map/MapPresets';
+import { BALANCE } from '../utils/Balance';
+import { Vector } from '../utils/Vector';
 import { Wall } from '../entities/Wall';
 import { Hazard } from '../entities/Hazard';
 import { Particle } from '../entities/Particle';
@@ -16,7 +22,7 @@ import { EntitySystem } from '../systems/EntitySystem';
 import type { GameStateSnapshot, SerializedTank } from '@/lib/socket/events';
 import type { LANNetworkManager } from '../multiplayer/LANNetworkManager';
 import { mulberry32 } from '../utils/seededRandom';
-import { encodeSnapshot, type NetBullet, type NetInput, type NetSnapshot, type NetTank } from '../multiplayer/netcodec';
+import { encodeSnapshot, type NetBullet, type NetMine, type NetInput, type NetSnapshot, type NetTank } from '../multiplayer/netcodec';
 
 export type GameMode = 'local' | 'ai' | 'online' | 'lan';
 export type GameState = 'menu' | 'playing' | 'paused' | 'gameover';
@@ -129,6 +135,10 @@ export class Game {
   private walls: Wall[] = [];
   private crates: Wall[] = [];
   private hazards: Hazard[] = [];
+  private pads: Pad[] = [];
+  private lasers: SweepLaser[] = [];
+  private mines: Mine[] = [];
+  private spawns = { p1: new Vector(100, 350), p2: new Vector(900, 350) };
   private particles: Particle[] = [];
 
   // Scores
@@ -138,7 +148,8 @@ export class Game {
   private gameStartTime: number = 0;
   private lastPowerUpTime: number = 0;
   private suddenDeathActive: boolean = false;
-  private suddenDeathInset: number = 0;
+  private ringRadius: number = BALANCE.ring.startRadius;
+  private ringWarn = false;
   private roundWinner: number | null = null;
 
   // Animation frame + fixed-timestep simulation (60 ticks/s regardless of display refresh)
@@ -146,6 +157,7 @@ export class Game {
   private lastFrameTime: number = 0;
   private accumulator = 0;
   private static readonly TICK_MS = 1000 / 60;
+  private static readonly IDLE_INPUT: NetInput = { mx: 0, my: 0, shoot: false, charge: 0, dash: false, mine: false, aim: null };
   private static readonly MAX_STEPS = 5; // cap catch-up ticks per frame (no spiral of death)
   private simTimeMs = 0; // simulated clock: advances exactly TICK_MS per tick
   private simTicks = 0;
@@ -156,7 +168,7 @@ export class Game {
 
   // P2P host: guest input queue (one consumed per tick)
   private guestQueue: { seq: number; input: NetInput }[] = [];
-  private guestLast: NetInput = { mx: 0, my: 0, shoot: false, charge: 0 };
+  private guestLast: NetInput = { ...Game.IDLE_INPUT };
   private guestRecvSeq = 0; // newest seq received (u16)
   private guestAckSeq = 0; // last seq consumed by the sim (u16)
   private guestEmptyTicks = 0; // consecutive ticks with no new guest input
@@ -171,6 +183,7 @@ export class Game {
   private renderOffset = { x: 0, y: 0 }; // visual smoothing of reconciliation corrections
   private netBullets = new Map<number, Bullet>();
   private netPowerups = new Map<number, PowerUp>();
+  private netMines = new Map<number, Mine>();
   private static readonly INTERP_DELAY_MS = 100;
   private static readonly SENTINEL_TIMER = 99999; // "effect active" for snapshot-driven flags
 
@@ -298,6 +311,8 @@ export class Game {
       left: 'KeyA',
       right: 'KeyD',
       shoot: 'Space',
+      dash: 'ShiftLeft',
+      mine: 'KeyE',
     };
 
     const arrowControls: TankControls = {
@@ -306,6 +321,8 @@ export class Game {
       left: 'ArrowLeft',
       right: 'ArrowRight',
       shoot: 'Enter',
+      dash: 'ShiftRight',
+      mine: 'Slash',
     };
 
     // Assign controls based on mode and settings
@@ -335,8 +352,8 @@ export class Game {
       p2Controls = wasdControls;
     }
 
-    this.p1 = new Tank(1, 100, 350, Constants.PLAYER1_COLOR, p1Controls);
-    this.p2 = new Tank(2, 900, 350, Constants.PLAYER2_COLOR, p2Controls);
+    this.p1 = new Tank(1, this.spawns.p1.x, this.spawns.p1.y, Constants.PLAYER1_COLOR, p1Controls);
+    this.p2 = new Tank(2, this.spawns.p2.x, this.spawns.p2.y, Constants.PLAYER2_COLOR, p2Controls);
 
     // Mark P2 as AI-controlled if in AI mode
     if (this.mode === 'ai') {
@@ -345,7 +362,7 @@ export class Game {
 
     this.gameStartTime = Date.now();
     this.suddenDeathActive = false;
-    this.suddenDeathInset = 0;
+    this.ringRadius = BALANCE.ring.startRadius;
 
     // Initialize game rules system (driven by the simulated clock, not the wall clock)
     this.gameRulesSystem = new GameRulesSystem(0, () => this.simTimeMs);
@@ -355,6 +372,8 @@ export class Game {
     this.walls = [];
     this.crates = [];
     this.hazards = [];
+    this.pads = [];
+    this.lasers = [];
 
     // In ONLINE mode, the server is authoritative for all entities
     // Client receives map data from server, don't create local copies with mismatched IDs
@@ -363,30 +382,18 @@ export class Game {
       return; // Server will send all entities with their IDs
     }
 
-    // Static layout: identical on host and guest (the shared seed drives host-side randomness)
-    // Static Walls
-    this.walls.push(new Wall(450, 300, 100, 100)); // Center
-
-    this.walls.push(new Wall(150, 100, 50, 150));
-    this.walls.push(new Wall(800, 100, 50, 150));
-    this.walls.push(new Wall(150, 450, 50, 150));
-    this.walls.push(new Wall(800, 450, 50, 150));
-
-    // Hazard Zones (if enabled)
-    if (this.settings.hazards) {
-      this.hazards.push(new Hazard(425, 50, 150, 100, 'RADIATION'));
-      this.hazards.push(new Hazard(425, 550, 150, 100, 'RADIATION'));
-    }
-
-    // Destructible Crates (if enabled)
-    if (this.settings.destructibleCrates) {
-      this.crates.push(new Wall(250, 200, 40, 40, true));
-      this.crates.push(new Wall(250, 460, 40, 40, true));
-      this.crates.push(new Wall(710, 200, 40, 40, true));
-      this.crates.push(new Wall(710, 460, 40, 40, true));
-      this.crates.push(new Wall(450, 200, 100, 40, true));
-      this.crates.push(new Wall(450, 460, 100, 40, true));
-    }
+    // Same seed + mapVariant on both peers -> identical walls, crates, hazards, pads, lasers and spawns
+    const variant = (['classic', 'maze', 'open', 'fortress', 'random'] as const).includes(this.settings.mapVariant as MapVariant)
+      ? (this.settings.mapVariant as MapVariant)
+      : 'classic';
+    const map = new MapGenerator(this.seed).generateMap(variant);
+    this.walls = map.walls;
+    this.crates = this.settings.destructibleCrates ? map.crates : [];
+    this.hazards = this.settings.hazards ? map.hazards : [];
+    this.lasers = this.settings.hazards ? map.lasers : [];
+    this.pads = map.pads;
+    const sp = chooseSpawns(map, mulberry32((this.seed ^ 0x9e3779b9) >>> 0));
+    this.spawns = { p1: sp.p1, p2: sp.p2 };
   }
 
   private spawnPowerUp(): void {
@@ -395,6 +402,7 @@ export class Game {
     const powerup = this.entitySystem.spawnPowerUp(this.walls, this.crates, this.hazards, this.rng);
     if (powerup) {
       powerup.netId = this.nextNetId++ & 0xffff;
+      powerup.spawnTimer = BALANCE.telegraphFrames; // 2 s telegraph before it can be taken
       this.powerups.push(powerup);
     }
   }
@@ -471,10 +479,11 @@ export class Game {
       this.guestAckSeq = next.seq;
       this.guestEmptyTicks = 0;
     } else if (++this.guestEmptyTicks > 12) {
-      this.guestLast = { mx: 0, my: 0, shoot: false, charge: 0 }; // ...but not forever (frozen/lagging guest)
+      this.guestLast = { ...Game.IDLE_INPUT }; // ...but not forever (frozen/lagging guest)
     }
-    const { mx, my, shoot } = this.guestLast;
+    const { mx, my, shoot, dash, mine, aim } = this.guestLast;
     const c = this.p2.controls;
+    this.p2.aimInput = aim;
     const dz = Constants.INPUT_DEADZONE;
     const keys: Record<string, boolean> = {};
     if (mx > dz) keys[c.right] = true;
@@ -482,6 +491,8 @@ export class Game {
     if (my > dz) keys[c.down] = true;
     else if (my < -dz) keys[c.up] = true;
     if (shoot) keys[c.shoot] = true;
+    if (dash) keys[c.dash] = true;
+    if (mine) keys[c.mine] = true;
     return keys;
   }
 
@@ -490,15 +501,17 @@ export class Game {
     this.bullets.push(...list);
   }
 
-  private static readonly POWERUP_TYPES: PowerUpType[] = ['HEALTH', 'SPEED', 'SHOTGUN', 'LASER', 'SHIELD'];
+  private static readonly WEAPONS: WeaponType[] = ['NORMAL', 'SHOTGUN', 'LASER', 'SPREAD'];
+  private static readonly BULLET_TYPES: BulletType[] = ['NORMAL', 'CHARGE', 'SHOTGUN', 'LASER'];
 
   private toNetTank(t: Tank): NetTank {
     return {
       x: t.pos.x, y: t.pos.y, rot: t.angle, vx: 0, vy: 0,
       health: t.health, ammo: t.ammo,
       charge: Math.min(1, t.chargeLevel / t.chargeThreshold),
-      alive: !t.dead, shield: t.shieldTimer > 0, speed: t.speedTimer > 0,
-      rapid: t.weaponTimer > 0, reloading: t.isReloading,
+      alive: !t.dead, shield: t.shieldTimer > 0, speed: t.speedTimer > 0, reloading: t.isReloading,
+      weapon: t.weaponTimer > 0 ? Math.max(0, Game.WEAPONS.indexOf(t.currentWeapon)) : 0,
+      bounce: t.bounceTimer > 0, cloak: t.cloakTimer > 0, protect: t.spawnProt > 0, mines: t.mines, dash: t.dashCd,
     };
   }
 
@@ -506,7 +519,9 @@ export class Game {
   private sendSnapshot(): void {
     const bullets: NetBullet[] = this.bullets.map((b) => ({
       id: b.netId, x: b.pos.x, y: b.pos.y, vx: b.vel.x, vy: b.vel.y, owner: b.ownerId - 1,
+      type: Game.BULLET_TYPES.indexOf(b.type),
     }));
+    const mines: NetMine[] = this.mines.map((m) => ({ id: m.netId, x: m.x, y: m.y, owner: m.ownerId - 1, armed: m.armed }));
     const snap: NetSnapshot = {
       tick: this.simTicks,
       ack: this.guestAckSeq,
@@ -516,8 +531,9 @@ export class Game {
       tanks: [this.toNetTank(this.p1), this.toNetTank(this.p2)],
       bullets,
       powerups: this.powerups.map((p) => ({
-        id: p.netId, type: Game.POWERUP_TYPES.indexOf(p.type), x: p.pos.x, y: p.pos.y,
+        id: p.netId, type: POWERUP_TYPES.indexOf(p.type), x: p.pos.x, y: p.pos.y, tele: p.spawnTimer > 0,
       })),
+      mines,
       crates: this.crates.map((c, index) => ({ index, hp: c.active ? c.health : 0 })),
     };
     this.lanNetworkManager?.sendSnapshot(encodeSnapshot(snap));
@@ -530,10 +546,16 @@ export class Game {
     tank.ammo = nt.ammo;
     tank.chargeLevel = nt.charge * tank.chargeThreshold;
     tank.isCharging = nt.charge > 0;
-    tank.shieldTimer = nt.shield ? Game.SENTINEL_TIMER : 0;
-    tank.speedTimer = nt.speed ? Game.SENTINEL_TIMER : 0;
-    tank.weaponTimer = nt.rapid ? Game.SENTINEL_TIMER : 0;
-    tank.currentWeapon = nt.rapid ? 'SHOTGUN' : 'NORMAL'; // snapshot has no weapon type
+    const on = (v: boolean) => (v ? Game.SENTINEL_TIMER : 0);
+    tank.shieldTimer = on(nt.shield);
+    tank.speedTimer = on(nt.speed);
+    tank.weaponTimer = on(nt.weapon !== 0);
+    tank.currentWeapon = Game.WEAPONS[nt.weapon] ?? 'NORMAL';
+    tank.bounceTimer = on(nt.bounce);
+    tank.cloakTimer = on(nt.cloak);
+    tank.spawnProt = on(nt.protect);
+    tank.mines = nt.mines;
+    tank.dashCd = nt.dash;
     if (nt.reloading && !tank.isReloading) tank.reloadTimer = tank.reloadDuration;
     tank.isReloading = nt.reloading;
     if (ownPose) {
@@ -549,7 +571,7 @@ export class Game {
     const dz = Constants.INPUT_DEADZONE;
     const mx = input.mx > dz ? 1 : input.mx < -dz ? -1 : 0;
     const my = input.my > dz ? 1 : input.my < -dz ? -1 : 0;
-    this.p2.applyMovement(mx, my, this.walls, this.crates, this.p1);
+    this.p2.applyMovement(mx, my, this.walls, this.crates, this.p1, { aim: input.aim, dash: input.dash, pads: this.pads });
   }
 
   /** Guest: a snapshot arrived. Reconcile own tank, buffer the rest for interpolation. */
@@ -630,12 +652,10 @@ export class Game {
       const y = pa ? this.lerp(pa.y, nb.y, k) : nb.y;
       let bullet = this.netBullets.get(nb.id);
       if (!bullet) {
-        const speed = Math.hypot(nb.vx, nb.vy); // bullet type is implied by its speed
-        const type = speed >= Constants.LASER_SPEED - 0.5 ? 'LASER' : speed >= Constants.CHARGE_BULLET_SPEED - 0.5 ? 'CHARGE' : 'NORMAL';
         bullet = new Bullet(
           x, y, Math.atan2(nb.vy, nb.vx),
           nb.owner === 0 ? Constants.PLAYER1_COLOR : Constants.PLAYER2_COLOR,
-          nb.owner + 1, type
+          nb.owner + 1, Game.BULLET_TYPES[nb.type] ?? 'NORMAL'
         );
         this.netBullets.set(nb.id, bullet);
       }
@@ -657,14 +677,35 @@ export class Game {
     for (const np of b.s.powerups) {
       let pu = this.netPowerups.get(np.id);
       if (!pu) {
-        pu = new PowerUp(np.x, np.y, Game.POWERUP_TYPES[np.type] ?? 'HEALTH', `net-${np.id}`);
+        pu = new PowerUp(np.x, np.y, POWERUP_TYPES[np.type] ?? 'HEALTH', `net-${np.id}`);
         this.netPowerups.set(np.id, pu);
       }
+      pu.spawnTimer = np.tele ? Math.max(1, pu.spawnTimer || BALANCE.telegraphFrames) : 0; // counts down locally
       livePu.add(np.id);
       powerups.push(pu);
     }
     for (const id of this.netPowerups.keys()) if (!livePu.has(id)) this.netPowerups.delete(id);
     this.powerups = powerups;
+
+    const mines: Mine[] = [];
+    const liveMines = new Set<number>();
+    for (const nm of b.s.mines) {
+      let m = this.netMines.get(nm.id);
+      if (!m) {
+        m = new Mine(nm.x, nm.y, nm.owner + 1);
+        this.netMines.set(nm.id, m);
+      }
+      m.armTimer = nm.armed ? 0 : 1;
+      liveMines.add(nm.id);
+      mines.push(m);
+    }
+    for (const [id, m] of this.netMines) {
+      if (!liveMines.has(id)) {
+        this.createExplosion(m.x, m.y, '#ff3333', 30);
+        this.netMines.delete(id);
+      }
+    }
+    this.mines = mines;
   }
 
   private updateGuest(keys: Record<string, boolean>): void {
@@ -674,6 +715,9 @@ export class Game {
       my: (keys[c.down] ? 1 : 0) - (keys[c.up] ? 1 : 0),
       shoot: !!keys[c.shoot],
       charge: 0,
+      dash: !!keys[c.dash],
+      mine: !!keys[c.mine],
+      aim: this.touchAim(1, this.p2, this.p1),
     };
     const seq = ++this.inputSeq;
     this.pendingInputs.push({ seq, input });
@@ -692,9 +736,8 @@ export class Game {
     // Reload bar runs locally between snapshots
     for (const t of [this.p1, this.p2]) if (t.isReloading && t.reloadTimer > 0) t.reloadTimer--;
 
-    const sd = this.gameRulesSystem.updateSuddenDeath(this.settings, this.settings.gameSpeed);
-    this.suddenDeathActive = sd.active;
-    this.suddenDeathInset = sd.inset;
+    this.syncRing();
+    this.mines.forEach((m) => m.update());
 
     for (const p of this.powerups) p.update();
     for (let i = this.particles.length - 1; i >= 0; i--) {
@@ -902,7 +945,6 @@ export class Game {
 
     // Apply sudden death state
     this.suddenDeathActive = mergedState.suddenDeath;
-    this.suddenDeathInset = mergedState.suddenDeathInset;
 
     // Update game start time to match server game time (server sends in seconds, convert to ms)
     this.gameStartTime = Date.now() - (mergedState.gameTime * 1000);
@@ -1086,10 +1128,8 @@ export class Game {
         this.crates,
         this.hazards,
         remoteTank,
-        this.suddenDeathActive,
-        this.suddenDeathInset,
-        this.settings,
-        1.0
+        this.suddenDeathActive ? this.ringRadius : null,
+        this.settings
       );
     }
   }
@@ -1334,10 +1374,8 @@ export class Game {
         this.crates,
         this.hazards,
         remoteTank,
-        this.suddenDeathActive,
-        this.suddenDeathInset,
-        this.settings,
-        deltaMultiplier
+        this.suddenDeathActive ? this.ringRadius : null,
+        this.settings
       );
 
       // Mark new bullets as predicted for reconciliation
@@ -1400,97 +1438,106 @@ export class Game {
       }
     }
 
-    // Update tanks with game speed multiplier
+    // Update tanks (the 2 s power-up telegraph, ring and map gadgets are part of the same fixed step)
+    this.syncRing();
+    const ring = this.suddenDeathActive ? this.ringRadius : null;
+    this.p1.aimInput = this.touchAim(1, this.p1, this.p2);
     const p1Bullets = this.p1.update(
-      p1Keys,
-      this.walls,
-      this.crates,
-      this.hazards,
-      this.p2,
-      this.suddenDeathActive,
-      this.suddenDeathInset,
-      this.settings,
-      deltaMultiplier
+      p1Keys, this.walls, this.crates, this.hazards, this.p2, ring, this.settings, this.pads
     );
     this.pushBullets(p1Bullets);
+    this.tryDropMine(this.p1, p1Keys);
 
     // Get P2 input (AI or keyboard)
     if (this.mode === 'ai' && this.tankAI) {
       const aiInput = this.tankAI.update(
-        this.p2,
-        this.p1,
-        this.bullets,
-        this.walls,
-        this.crates,
-        this.powerups,
-        this.hazards,
-        this.suddenDeathActive,
-        this.suddenDeathInset
+        this.p2, this.p1, this.bullets, this.walls, this.crates, this.powerups, this.hazards, ring, this.mines
       );
 
-      // Apply AI aiming angle before tank update
-      if (aiInput.targetAngle !== undefined) {
-        this.p2.angle = aiInput.targetAngle;
-      }
-
-      p2Keys = {
-        ...keys,
-        ...this.tankAI.getVirtualKeyState(aiInput, this.p2.controls),
-      };
+      // The AI turns at tank speed like everyone else, and never reads the keyboard
+      this.p2.aimInput = aiInput.targetAngle ?? this.p2.angle;
+      p2Keys = this.tankAI.getVirtualKeyState(aiInput, this.p2.controls);
     } else if (this.mode === 'lan') {
-      // P2P host: P2 is the remote guest
+      // P2P host: P2 is the remote guest (also sets p2.aimInput)
       p2Keys = this.nextGuestKeys();
+    } else {
+      this.p2.aimInput = this.touchAim(2, this.p2, this.p1);
     }
 
     const p2Bullets = this.p2.update(
-      p2Keys,
-      this.walls,
-      this.crates,
-      this.hazards,
-      this.p1,
-      this.suddenDeathActive,
-      this.suddenDeathInset,
-      this.settings,
-      deltaMultiplier
+      p2Keys, this.walls, this.crates, this.hazards, this.p1, ring, this.settings, this.pads
     );
     this.pushBullets(p2Bullets);
+    this.tryDropMine(this.p2, p2Keys);
 
-    this.stepWorld(deltaMultiplier);
+    this.stepWorld();
 
     // P2P host: 30 Hz snapshots (every 2nd tick)
     if (this.mode === 'lan' && this.state === 'playing' && this.simTicks % 2 === 0) this.sendSnapshot();
   }
 
-  /** Shared world step (rules, power-ups, bullets, particles) after the tanks have moved. */
-  private stepWorld(deltaMultiplier: number): void {
-    // Check deaths from hazards or sudden death during tank update
-    if (this.p1.dead) {
-      this.createExplosion(this.p1.pos.x, this.p1.pos.y, this.p1.color, 50);
-      this.endGame(2);
-      return;
-    }
-    if (this.p2.dead) {
-      this.createExplosion(this.p2.pos.x, this.p2.pos.y, this.p2.color, 50);
-      this.endGame(1);
-      return;
-    }
+  /** Ring radius / warning from the match clock (identical on host and guest). */
+  private syncRing(): void {
+    const sd = this.gameRulesSystem.updateSuddenDeath(this.settings);
+    this.suddenDeathActive = sd.active;
+    this.ringRadius = sd.radius;
+    this.ringWarn = sd.warn;
+  }
 
-    // Timer & Sudden Death - delegate to GameRulesSystem
-    const suddenDeathState = this.gameRulesSystem.updateSuddenDeath(this.settings, deltaMultiplier);
-    this.suddenDeathActive = suddenDeathState.active;
-    this.suddenDeathInset = suddenDeathState.inset;
+  private tryDropMine(t: Tank, keys: Record<string, boolean>): void {
+    const held = !!keys[t.controls.mine];
+    if (held && !t.mineHeld && t.mines > 0 && !t.dead) {
+      t.mines--;
+      const mine = new Mine(t.pos.x, t.pos.y, t.id);
+      mine.netId = this.nextNetId++ & 0xffff;
+      this.mines.push(mine);
+      if (this.mines.length > 16) this.mines.shift();
+    }
+    t.mineHeld = held;
+  }
 
-    // Check time limit win condition (local/AI mode only - server handles online mode)
+  /**
+   * Aim for a touch player (twin-stick aim stick, or the move stick), lightly pulled toward the enemy.
+   * null = no touch input in use, so the tank turns toward its movement like keyboard play.
+   */
+  private touchAim(slot: 1 | 2, me: Tank, enemy: Tank): number | null {
+    const im = this.inputManager;
+    const stick = im.getAimStick(slot);
+    const move = im.getTouchMove(slot);
+    let base: number | null = null;
+    if (stick) base = Math.atan2(stick.y, stick.x);
+    else if (im.twinStick && move) return me.angle; // twin-stick: hold the aim while only moving
+    else if (move) base = Math.atan2(move.y, move.x);
+    if (base === null) return null;
+    const to = Math.atan2(enemy.pos.y - me.pos.y, enemy.pos.x - me.pos.x);
+    let diff = to - base;
+    while (diff <= -Math.PI) diff += Math.PI * 2;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    return Math.abs(diff) < 0.2 && !enemy.dead ? base + diff * 0.7 : base; // ~11 degree cone, light pull
+  }
+
+  /** Someone died this tick: end the match. A double kill is decided by the seeded RNG (explicit, host-only). */
+  private resolveDeaths(): boolean {
+    const d1 = this.p1.dead;
+    const d2 = this.p2.dead;
+    if (!d1 && !d2) return false;
+    if (d1) this.createExplosion(this.p1.pos.x, this.p1.pos.y, this.p1.color, 50);
+    if (d2) this.createExplosion(this.p2.pos.x, this.p2.pos.y, this.p2.color, 50);
+    this.endGame(d1 && d2 ? (this.rng() < 0.5 ? 1 : 2) : d1 ? 2 : 1);
+    return true;
+  }
+
+  /** Shared world step (rules, power-ups, bullets, mines, lasers) after the tanks have moved. */
+  private stepWorld(): void {
+    if (this.resolveDeaths()) return;
+
+    // Time limit (local/AI/host): higher health wins, a dead level race goes to overtime
     if (this.mode !== 'online') {
-      const timeLimitWinner = this.gameRulesSystem.checkTimeLimit(
-        this.settings,
-        this.scores,
-        this.p1.health,
-        this.p2.health
-      );
-
-      if (timeLimitWinner !== null) {
-        this.endGame(timeLimitWinner);
+      const result = this.gameRulesSystem.checkTimeLimit(this.settings, this.scores, this.p1.health, this.p2.health);
+      if (result === 'OT') {
+        this.p1.health = this.p2.health = 1; // overtime: the next hit wins
+      } else if (result !== null) {
+        this.endGame(result);
         return;
       }
     }
@@ -1525,6 +1572,28 @@ export class Game {
       }
     }
 
+    // Sweeping lasers: a tick of damage every few ticks while a tank is in the beam (shield blocks it)
+    if (this.simTicks % BALANCE.laser.everyTicks === 0) {
+      const t = this.simTimeMs / 1000;
+      for (const laser of this.lasers) {
+        for (const tank of [this.p1, this.p2]) {
+          if (!tank.dead && laser.hits(tank.pos.x, tank.pos.y, t)) tank.hit(false, BALANCE.laser.damage);
+        }
+      }
+    }
+
+    // Mines: arm, then blow when a tank is close; the blast hurts everyone in range (shield blocks)
+    for (let i = this.mines.length - 1; i >= 0; i--) {
+      const m = this.mines[i];
+      m.update();
+      if (!m.armed || !([this.p1, this.p2].some((t) => !t.dead && Math.hypot(t.pos.x - m.x, t.pos.y - m.y) < BALANCE.mine.trigger))) continue;
+      for (const t of [this.p1, this.p2]) {
+        if (!t.dead && Math.hypot(t.pos.x - m.x, t.pos.y - m.y) < BALANCE.mine.blast) t.hit(false, BALANCE.mine.damage);
+      }
+      this.createExplosion(m.x, m.y, '#ff3333', 30);
+      this.mines.splice(i, 1);
+    }
+
     // Update bullets
     for (let i = this.bullets.length - 1; i >= 0; i--) {
       const b = this.bullets[i];
@@ -1537,8 +1606,7 @@ export class Game {
       }
 
       // Hit detection
-      const tanks = [this.p1, this.p2];
-      for (const tank of tanks) {
+      for (const tank of [this.p1, this.p2]) {
         if (tank.dead) continue;
 
         // Skip self-hit if friendly fire is off
@@ -1551,14 +1619,9 @@ export class Game {
           b.pos.y > tank.pos.y - 18 &&
           b.pos.y < tank.pos.y + 18
         ) {
-          const damage = tank.hit(false, b.damage);
+          tank.hit(false, b.damage);
           b.active = false;
           this.createExplosion(b.pos.x, b.pos.y, b.color, 8);
-
-          if (tank.dead) {
-            this.createExplosion(tank.pos.x, tank.pos.y, tank.color, 50);
-            this.endGame(tank.id === 1 ? 2 : 1);
-          }
           break;
         }
       }
@@ -1575,6 +1638,8 @@ export class Game {
         this.particles.splice(i, 1);
       }
     }
+
+    this.resolveDeaths();
   }
 
   /** React may remount the <canvas> (mobile layout / rotation); keep drawing to the live one. */
@@ -1618,6 +1683,10 @@ export class Game {
       this.p2.pos.y += o.y;
     }
 
+    // Cloak: the owner still sees their own tank; everyone else barely does
+    const viewer = this.mode === 'ai' ? 1 : this.mode === 'lan' ? (isGuest ? 2 : 1) : 0;
+    for (const t of [this.p1, this.p2]) t.cloakAlpha = viewer === 0 ? 0.3 : viewer === t.id ? 0.5 : 0.1;
+
     const cw = this.canvas.width || Constants.GAME_WIDTH;
     const ch = this.canvas.height || Constants.GAME_HEIGHT;
     const scale = Math.min(cw / Constants.GAME_WIDTH, ch / Constants.GAME_HEIGHT);
@@ -1641,11 +1710,16 @@ export class Game {
           walls: this.walls,
           crates: this.crates,
           hazards: this.hazards,
-          particles: this.particles
+          particles: this.particles,
+          mines: this.mines,
+          pads: this.pads,
+          lasers: this.lasers,
+          time: this.simTimeMs / 1000,
         },
         {
           active: this.suddenDeathActive,
-          inset: this.suddenDeathInset
+          radius: this.ringRadius,
+          warn: this.ringWarn,
         },
         this.roundWinner,
         this.scores
@@ -1716,17 +1790,21 @@ export class Game {
     this.powerups = [];
     this.createMap();
 
-    this.p1 = new Tank(1, 100, 350, Constants.PLAYER1_COLOR, this.p1.controls);
-    this.p2 = new Tank(2, 900, 350, Constants.PLAYER2_COLOR, this.p2.controls);
+    this.p1 = new Tank(1, this.spawns.p1.x, this.spawns.p1.y, Constants.PLAYER1_COLOR, this.p1.controls);
+    this.p2 = new Tank(2, this.spawns.p2.x, this.spawns.p2.y, Constants.PLAYER2_COLOR, this.p2.controls);
+    if (this.mode === 'ai') this.p2.isAIControlled = true;
 
     this.gameStartTime = Date.now();
     this.simTimeMs = 0;
     this.simTicks = 0;
     this.suddenDeathActive = false;
-    this.suddenDeathInset = 0;
+    this.ringRadius = BALANCE.ring.startRadius;
+    this.ringWarn = false;
+    this.mines = [];
+    this.netMines.clear();
     this.lastWinner = null;
     this.guestQueue = [];
-    this.guestLast = { mx: 0, my: 0, shoot: false, charge: 0 };
+    this.guestLast = { ...Game.IDLE_INPUT };
     this.guestRecvSeq = this.guestAckSeq = this.guestEmptyTicks = 0;
     this.rng = mulberry32(this.seed);
     this.pendingInputs = [];
@@ -1781,6 +1859,9 @@ export class Game {
       scores: { p1: this.scores.p1, p2: this.scores.p2 },
       elapsedSec: Math.floor(this.gameRulesSystem.getGameTime() / 1000),
       suddenDeath: this.gameRulesSystem.getSuddenDeathState().active,
+      overtime: this.settings.timeLimitEnabled && this.gameRulesSystem.getGameTime() >= this.settings.timeLimitSeconds * 1000,
+      p1Mines: this.p1.mines, p2Mines: this.p2.mines,
+      p1Dash: this.p1.dashCd === 0, p2Dash: this.p2.dashCd === 0,
     };
   }
 

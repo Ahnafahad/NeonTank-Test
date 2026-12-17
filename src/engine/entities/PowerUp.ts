@@ -1,8 +1,11 @@
 // PowerUp class (extracted from HTML lines 473-520)
 import { Vector } from '../utils/Vector';
 import { Constants } from '../utils/Constants';
+import { BALANCE } from '../utils/Balance';
 
-export type PowerUpType = 'HEALTH' | 'SPEED' | 'SHOTGUN' | 'LASER' | 'SHIELD';
+export type PowerUpType = 'HEALTH' | 'SPEED' | 'SHOTGUN' | 'LASER' | 'SHIELD' | 'BOUNCE' | 'SPREAD' | 'MINE' | 'CLOAK';
+// Index = wire id in the snapshot codec. Append only.
+export const POWERUP_TYPES: PowerUpType[] = ['HEALTH', 'SPEED', 'SHOTGUN', 'LASER', 'SHIELD', 'BOUNCE', 'SPREAD', 'MINE', 'CLOAK'];
 
 export class PowerUp {
   public pos: Vector;
@@ -10,6 +13,7 @@ export class PowerUp {
   public radius: number;
   public pulse: number;
   public active: boolean;
+  public spawnTimer = 0; // >0: telegraph ghost, not collectable yet (frames)
   public id: string;
   public netId: number = 0; // small numeric id used by the P2P snapshot codec
 
@@ -25,10 +29,27 @@ export class PowerUp {
 
   update(): void {
     this.pulse += 0.05;
+    if (this.spawnTimer > 0) this.spawnTimer--;
   }
 
   draw(ctx: CanvasRenderingContext2D): void {
     if (!this.active) return;
+
+    if (this.spawnTimer > 0) {
+      // Telegraph: a ring that contracts onto the spot until the power-up materialises
+      const k = Math.min(1, this.spawnTimer / BALANCE.telegraphFrames);
+      ctx.save();
+      ctx.strokeStyle = `rgba(255,255,255,${0.9 - k * 0.6})`;
+      ctx.shadowBlur = 10;
+      ctx.shadowColor = '#fff';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.arc(this.pos.x, this.pos.y, 14 + k * 26, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
 
     const s = 1 + Math.sin(this.pulse) * 0.2;
     ctx.save();
@@ -59,6 +80,22 @@ export class PowerUp {
         color = '#0088ff';
         label = 'SH';
         break;
+      case 'BOUNCE':
+        color = '#ffee00';
+        label = 'BN';
+        break;
+      case 'SPREAD':
+        color = '#ff6600';
+        label = 'SP';
+        break;
+      case 'MINE':
+        color = '#ff3333';
+        label = 'MN';
+        break;
+      case 'CLOAK':
+        color = '#aa88ff';
+        label = 'CL';
+        break;
     }
 
     ctx.shadowBlur = 15;
@@ -82,7 +119,7 @@ export class PowerUp {
   }
 
   isCollidingWith(pos: Vector, radius: number): boolean {
-    if (!this.active) return false;
+    if (!this.active || this.spawnTimer > 0) return false;
     return this.pos.distanceTo(pos) < this.radius + radius;
   }
 }

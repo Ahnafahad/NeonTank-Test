@@ -11,12 +11,35 @@ import {
   HazardConfig,
   RANDOM_MAP_PARAMS,
 } from './MapPresets';
+import { SweepLaser, makePads, type Pad } from '../entities/MapGadgets';
 
 export interface MapData {
   walls: Wall[];
   crates: Wall[];
   hazards: Hazard[];
   spawnPoints: { p1: Vector; p2: Vector };
+  pads: Pad[];
+  lasers: SweepLaser[];
+}
+
+/**
+ * Pick start positions: the preset spawn plus a few shifted candidates, each point-reflected for the
+ * enemy so they always start far apart (>= 550 px) and never inside cover. Seeded: host and guest agree.
+ */
+export function chooseSpawns(m: MapData, rng: () => number): { p1: Vector; p2: Vector } {
+  const base = m.spawnPoints;
+  const cover = [...m.walls, ...m.crates];
+  const clear = (v: Vector) =>
+    v.x >= 40 && v.x <= Constants.GAME_WIDTH - 40 && v.y >= 40 && v.y <= Constants.GAME_HEIGHT - 40 &&
+    !cover.some((w) => v.x > w.x - 32 && v.x < w.x + w.w + 32 && v.y > w.y - 32 && v.y < w.y + w.h + 32) &&
+    !m.hazards.some((h) => h.isPointInside(v.x, v.y));
+  const cands: { p1: Vector; p2: Vector }[] = [base];
+  for (const [dx, dy] of [[0, -130], [0, 130], [0, -65], [0, 65], [45, -90], [45, 90]]) {
+    const p1 = new Vector(base.p1.x + dx, base.p1.y + dy);
+    const p2 = new Vector(Constants.GAME_WIDTH - p1.x, Constants.GAME_HEIGHT - p1.y);
+    if (clear(p1) && clear(p2) && p1.distanceTo(p2) >= 550) cands.push({ p1, p2 });
+  }
+  return cands[Math.floor(rng() * cands.length)];
 }
 
 export class MapGenerator {
@@ -74,7 +97,8 @@ export class MapGenerator {
       p2: new Vector(preset.spawnPoints.p2.x, preset.spawnPoints.p2.y),
     };
 
-    return { walls, crates, hazards, spawnPoints };
+    const lasers = (preset.lasers ?? []).map((l) => new SweepLaser(l.axis, l.min, l.max, l.phase ?? 0));
+    return { walls, crates, hazards, spawnPoints, pads: makePads(preset.pads ?? []), lasers };
   }
 
   /**
@@ -188,7 +212,25 @@ export class MapGenerator {
       }
     }
 
-    return { walls, crates, hazards, spawnPoints };
+    // One sweeping laser, plus a point-symmetric pad pair when a clear spot exists
+    const laser = new SweepLaser(this.randomInt(0, 1) ? 'h' : 'v', 0, 0, this.seededRandom());
+    laser.min = laser.axis === 'h' ? 90 : 160;
+    laser.max = laser.axis === 'h' ? 610 : 840;
+    const lasers = [laser];
+    const pads: Pad[] = [];
+    const cover = [...walls, ...crates];
+    const free = (x: number, y: number) =>
+      !cover.some((w) => x > w.x - 45 && x < w.x + w.w + 45 && y > w.y - 45 && y < w.y + w.h + 45) &&
+      !hazards.some((h) => x > h.x - 30 && x < h.x + h.w + 30 && y > h.y - 30 && y < h.y + h.h + 30);
+    for (let i = 0; i < 20 && !pads.length; i++) {
+      const x = this.randomInt(180, 400);
+      const y = this.randomInt(100, 600);
+      const x2 = Constants.GAME_WIDTH - x;
+      const y2 = Constants.GAME_HEIGHT - y;
+      if (free(x, y) && free(x2, y2)) pads.push(...makePads([[x, y, x2, y2]]));
+    }
+
+    return { walls, crates, hazards, spawnPoints, pads, lasers };
   }
 
   /**

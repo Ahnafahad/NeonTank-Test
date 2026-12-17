@@ -9,10 +9,11 @@ type Hud = ReturnType<Game['getHud']>;
 const EMPTY: Hud = {
   p1Health: 100, p2Health: 100, p1Reloading: false, p2Reloading: false, p1Charge: 0, p2Charge: 0,
   scores: { p1: 0, p2: 0 }, elapsedSec: 0, suddenDeath: false,
+  overtime: false, p1Mines: 0, p2Mines: 0, p1Dash: true, p2Dash: true,
 };
 const sameHud = (a: Hud, b: Hud) =>
   a.p1Health === b.p1Health && a.p2Health === b.p2Health && a.scores.p1 === b.scores.p1 &&
-  a.scores.p2 === b.scores.p2 && a.elapsedSec === b.elapsedSec && a.suddenDeath === b.suddenDeath;
+  a.scores.p2 === b.scores.p2 && a.elapsedSec === b.elapsedSec && a.suddenDeath === b.suddenDeath && a.overtime === b.overtime;
 
 const formatTime = (sec: number) =>
   `${Math.floor(sec / 60).toString().padStart(2, '0')}:${(sec % 60).toString().padStart(2, '0')}`;
@@ -79,8 +80,8 @@ function GameHudImpl({ gameRef, netRef, mode, isOnlineHost, aiDifficulty, isMobi
           <span className="text-white mx-2">-</span>
           <span className="text-[#00ffff]">{hud.scores.p2}</span>
         </div>
-        <div className={`text-xs md:text-sm ${hud.suddenDeath ? 'text-red-500 animate-pulse font-bold' : 'text-gray-400'}`}>
-          {hud.suddenDeath ? 'SUDDEN DEATH!' : `Time: ${formatTime(hud.elapsedSec)}`}
+        <div className={`text-xs md:text-sm ${hud.suddenDeath || hud.overtime ? 'text-red-500 animate-pulse font-bold' : 'text-gray-400'}`}>
+          {hud.overtime ? 'OVERTIME: NEXT HIT WINS' : hud.suddenDeath ? 'SUDDEN DEATH!' : `Time: ${formatTime(hud.elapsedSec)}`}
         </div>
         <div className="text-[11px] md:text-xs text-gray-500 flex items-center justify-center gap-3">
           {lan && (
@@ -103,7 +104,7 @@ function GameHudImpl({ gameRef, netRef, mode, isOnlineHost, aiDifficulty, isMobi
       <div className="text-right">
         <div className="text-[#00ffff] font-bold text-xs md:text-sm mb-0.5 md:mb-1">
           {mode === 'ai'
-            ? `CPU (${aiDifficulty.charAt(0).toUpperCase()})`
+            ? `CPU (${aiDifficulty === 'expert' ? 'X' : aiDifficulty.charAt(0).toUpperCase()})`
             : lan
               ? (isOnlineHost ? 'OPPONENT' : 'YOU')
               : 'PLAYER 2'}

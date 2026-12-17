@@ -3,8 +3,9 @@ import { Vector } from '../../utils/Vector';
 import { Tank } from '../../entities/Tank';
 import { Wall } from '../../entities/Wall';
 import { Constants } from '../../utils/Constants';
+import { BALANCE } from '../../utils/Balance';
 
-export type AIDifficulty = 'easy' | 'medium' | 'hard';
+export type AIDifficulty = 'easy' | 'medium' | 'hard' | 'expert';
 
 interface AimResult {
   targetAngle: number;
@@ -36,12 +37,16 @@ export class AimingSystem {
       case 'hard':
         this.accuracyOffset = Math.PI / 18;
         break;
+      case 'expert':
+        this.accuracyOffset = Math.PI / 120; // 1.5 degrees
+        break;
     }
   }
 
   calculateAim(aiTank: Tank, targetTank: Tank, walls: Wall[], crates: Wall[]): AimResult {
     if (this.lastTargetPos !== null) {
-      this.targetVelocity = targetTank.pos.sub(this.lastTargetPos);
+      const v = targetTank.pos.sub(this.lastTargetPos); // px per tick
+      this.targetVelocity = this.difficulty === 'expert' ? this.targetVelocity.mult(0.6).add(v.mult(0.4)) : v;
     }
     this.lastTargetPos = targetTank.pos.clone();
 
@@ -52,6 +57,17 @@ export class AimingSystem {
     let predictedPos: Vector;
     if (this.difficulty === 'easy') {
       predictedPos = targetTank.pos;
+    } else if (this.difficulty === 'expert') {
+      // Lead the target: iterate the intercept time (ticks) against the real bullet speed
+      predictedPos = targetTank.pos;
+      for (let i = 0; i < 4; i++) {
+        const ticks = aiTank.pos.distanceTo(predictedPos) / bulletSpeed;
+        predictedPos = targetTank.pos.add(this.targetVelocity.mult(ticks));
+      }
+      predictedPos = new Vector(
+        Math.max(20, Math.min(Constants.GAME_WIDTH - 20, predictedPos.x)),
+        Math.max(20, Math.min(Constants.GAME_HEIGHT - 20, predictedPos.y))
+      );
     } else {
       const predictionFrames = Math.min(travelTime * 60, 60);
       predictedPos = targetTank.pos.add(this.targetVelocity.mult(predictionFrames));
@@ -59,7 +75,8 @@ export class AimingSystem {
 
     const direction = predictedPos.sub(aiTank.pos);
     let targetAngle = Math.atan2(direction.y, direction.x);
-    const randomOffset = (Math.random() - 0.5) * 2 * this.accuracyOffset;
+    // A cloaked target is guessed at, not tracked
+    const randomOffset = (Math.random() - 0.5) * 2 * this.accuracyOffset * (targetTank.cloakTimer > 0 ? 6 : 1);
     targetAngle += randomOffset;
 
     const hasLineOfSight = this.hasLineOfSight(aiTank.pos, predictedPos, walls, crates);
@@ -73,6 +90,7 @@ export class AimingSystem {
       case 'easy': confidence *= 0.4; break;
       case 'medium': confidence *= 0.7; break;
       case 'hard': confidence *= 0.95; break;
+      case 'expert': confidence = Math.max(confidence, 0.6) * (targetTank.cloakTimer > 0 ? 0.5 : 1); break;
     }
 
     const shouldShoot =
@@ -80,7 +98,7 @@ export class AimingSystem {
       confidence > 0.3 &&
       !aiTank.isReloading &&
       aiTank.cooldown <= 0 &&
-      (this.difficulty === 'hard' || Math.random() < confidence);
+      (this.difficulty === 'hard' || this.difficulty === 'expert' || Math.random() < confidence);
 
     return { targetAngle, shouldShoot, confidence };
   }
@@ -108,18 +126,14 @@ export class AimingSystem {
   }
 
   private getBulletSpeed(tank: Tank): number {
-    switch (tank.currentWeapon) {
-      case 'LASER': return Constants.LASER_SPEED;
-      case 'CHARGE': return Constants.CHARGE_BULLET_SPEED;
-      default: return Constants.BULLET_SPEED;
-    }
+    return BALANCE.bullet[tank.currentWeapon === 'SPREAD' ? 'NORMAL' : tank.currentWeapon].speed;
   }
 
   shouldChargeShot(aiTank: Tank, targetTank: Tank): boolean {
     if (this.difficulty === 'easy') return false;
     const distance = aiTank.pos.distanceTo(targetTank.pos);
     if (distance > 150 && distance < 400 && aiTank.ammo >= Constants.CHARGE_AMMO_COST && !aiTank.isReloading) {
-      return this.difficulty === 'hard' || Math.random() < 0.3;
+      return this.difficulty === 'hard' || this.difficulty === 'expert' || Math.random() < 0.3;
     }
     return false;
   }

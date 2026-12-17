@@ -47,7 +47,16 @@ function GameContent() {
   const [peerStatus, setPeerStatus] = useState<'ok' | 'reconnecting' | 'away'>('ok');
   const pauseFlags = useRef({ reconnecting: false, peerAway: false, selfAway: false });
   // Mobile fire button state; changes rarely, so the page re-renders only when it does
-  const [fire, setFire] = useState({ p1Reloading: false, p2Reloading: false, p1Charge: 0, p2Charge: 0 });
+  const [fire, setFire] = useState({ p1Reloading: false, p2Reloading: false, p1Charge: 0, p2Charge: 0, mines: 0, dashReady: true });
+  // Twin-stick aiming (touch): a per-device preference, kept in localStorage
+  const [twinStick, setTwinStick] = useState(false);
+  useEffect(() => {
+    try { setTwinStick(localStorage.getItem('ntd.twinStick') === '1'); } catch { /* storage blocked */ }
+  }, []);
+  useEffect(() => {
+    const im = gameRef.current?.getInputManager();
+    if (im) im.twinStick = twinStick;
+  });
   const [rematchWaiting, setRematchWaiting] = useState(false);
   const [peerWantsRematch, setPeerWantsRematch] = useState(false);
   const [matchNonce, setMatchNonce] = useState(0);
@@ -87,15 +96,18 @@ function GameContent() {
         return;
       }
       const h = g.getHud();
+      const guest = mode === 'lan' && !isOnlineHost; // the guest's own tank is P2
+      const mines = guest ? h.p2Mines : h.p1Mines;
+      const dashReady = guest ? h.p2Dash : h.p1Dash;
       setFire((prev) =>
         prev.p1Reloading === h.p1Reloading && prev.p2Reloading === h.p2Reloading &&
-        prev.p1Charge === h.p1Charge && prev.p2Charge === h.p2Charge
+        prev.p1Charge === h.p1Charge && prev.p2Charge === h.p2Charge && prev.mines === mines && prev.dashReady === dashReady
           ? prev
-          : { p1Reloading: h.p1Reloading, p2Reloading: h.p2Reloading, p1Charge: h.p1Charge, p2Charge: h.p2Charge }
+          : { p1Reloading: h.p1Reloading, p2Reloading: h.p2Reloading, p1Charge: h.p1Charge, p2Charge: h.p2Charge, mines, dashReady }
       );
     }, 100);
     return () => clearInterval(id);
-  }, [currentScreen, matchNonce, endGame]);
+  }, [currentScreen, matchNonce, endGame, mode, isOnlineHost]);
 
   // Initialize game when entering playing state
   useEffect(() => {
@@ -172,6 +184,7 @@ function GameContent() {
         (window as unknown as { __game?: Game }).__game = gameRef.current;
       }
 
+      gameRef.current.getInputManager().twinStick = twinStick;
       gameRef.current.start();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -351,6 +364,13 @@ function GameContent() {
               className="px-8 py-4 text-xl font-bold border-2 border-red-500 text-white rounded-full hover:bg-red-500 hover:shadow-[0_0_30px_rgba(239,68,68,0.5)] transition-all duration-200 uppercase tracking-wider"
             >
               Hard
+            </button>
+
+            <button
+              onClick={() => handleStartAIGame('expert')}
+              className="px-8 py-4 text-xl font-bold border-2 border-fuchsia-500 text-white rounded-full hover:bg-fuchsia-500 hover:shadow-[0_0_30px_rgba(217,70,239,0.5)] transition-all duration-200 uppercase tracking-wider"
+            >
+              Expert
             </button>
 
             <button
@@ -539,6 +559,20 @@ function GameContent() {
         p2Reloading={fire.p2Reloading}
         p1ChargeLevel={fire.p1Charge / 10}
         p2ChargeLevel={fire.p2Charge / 10}
+        onDashStart={() => gameRef.current?.getInputManager().setDashButton(1, true)}
+        onDashEnd={() => gameRef.current?.getInputManager().setDashButton(1, false)}
+        onMineStart={() => gameRef.current?.getInputManager().setMineButton(1, true)}
+        onMineEnd={() => gameRef.current?.getInputManager().setMineButton(1, false)}
+        onAimMove={(v: Vector) => gameRef.current?.getInputManager().setAimStick(1, v)}
+        onAimEnd={() => gameRef.current?.getInputManager().setAimStick(1, null)}
+        dashReady={fire.dashReady}
+        hasMine={fire.mines > 0}
+        twinStick={twinStick}
+        onToggleTwinStick={() => {
+          const next = !twinStick;
+          setTwinStick(next);
+          try { localStorage.setItem('ntd.twinStick', next ? '1' : '0'); } catch { /* storage blocked */ }
+        }}
         isOnlineMode={mode === 'lan'}
         singlePlayer={mode !== 'local'}
         localPlayer={mode === 'lan' && !isOnlineHost ? 2 : 1}

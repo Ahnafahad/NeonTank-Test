@@ -24,11 +24,20 @@ export interface SpawnConfig {
   p2: { x: number; y: number };
 }
 
+export interface LaserConfig {
+  axis: 'h' | 'v';
+  min: number;
+  max: number;
+  phase?: number;
+}
+
 export interface MapPresetConfig {
   walls: WallConfig[];
   crates: WallConfig[];
   hazards: HazardConfig[];
   spawnPoints: SpawnConfig;
+  pads?: [number, number, number, number][]; // teleport pad pairs x1,y1,x2,y2
+  lasers?: LaserConfig[]; // sweeping lasers (only when hazards are on)
 }
 
 // CLASSIC - The original map layout
@@ -131,6 +140,8 @@ const OPEN_PRESET: MapPresetConfig = {
     p1: { x: 100, y: 350 },
     p2: { x: 900, y: 350 },
   },
+  pads: [[250, 120, 750, 580], [250, 580, 750, 120]],
+  lasers: [{ axis: 'h', min: 90, max: 610 }],
 };
 
 // FORTRESS - Two fortified bases on each side
@@ -170,6 +181,8 @@ const FORTRESS_PRESET: MapPresetConfig = {
     p1: { x: 100, y: 350 },
     p2: { x: 900, y: 350 },
   },
+  pads: [[240, 120, 760, 580], [240, 580, 760, 120]],
+  lasers: [{ axis: 'v', min: 320, max: 680 }],
 };
 
 // Map presets object for easy access

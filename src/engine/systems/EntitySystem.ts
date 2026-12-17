@@ -1,5 +1,5 @@
 // Entity lifecycle management system
-import { PowerUp, PowerUpType } from '../entities/PowerUp';
+import { PowerUp, POWERUP_TYPES } from '../entities/PowerUp';
 import { Particle } from '../entities/Particle';
 import { Constants } from '../utils/Constants';
 
@@ -13,8 +13,7 @@ export class EntitySystem {
     hazards: any[],
     rng: () => number = Math.random
   ): PowerUp | null {
-    const powerUpTypes: PowerUpType[] = ['HEALTH', 'SPEED', 'SHOTGUN', 'LASER', 'SHIELD'];
-    const type = powerUpTypes[Math.floor(rng() * powerUpTypes.length)];
+    const type = POWERUP_TYPES[Math.floor(rng() * POWERUP_TYPES.length)];
 
     // Try to find valid spawn location (max 10 attempts)
     for (let attempts = 0; attempts < 10; attempts++) {

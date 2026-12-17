@@ -1,5 +1,5 @@
 // Game rules and win condition system
-import { Constants } from '../utils/Constants';
+import { BALANCE } from '../utils/Balance';
 import type { GameSettings } from '../core/Game';
 
 export interface GameScores {
@@ -8,16 +8,17 @@ export interface GameScores {
 }
 
 export interface SuddenDeathState {
-  active: boolean;
-  inset: number;
+  active: boolean; // ring is closing
+  radius: number; // safe radius around the arena centre
+  warn: boolean; // a few seconds before the ring starts
 }
+
+const INITIAL_RING: SuddenDeathState = { active: false, radius: BALANCE.ring.startRadius, warn: false };
 
 export class GameRulesSystem {
   private gameStartTime: number = 0;
-  private suddenDeathState: SuddenDeathState = {
-    active: false,
-    inset: 0
-  };
+  private suddenDeathState: SuddenDeathState = { ...INITIAL_RING };
+  public overtime = false; // time ran out level: the next hit wins
 
   // `now` lets the game drive time from its fixed-step tick counter instead of the wall clock.
   constructor(startTime: number, private now: () => number = Date.now) {
@@ -25,69 +26,34 @@ export class GameRulesSystem {
   }
 
   /**
-   * Check if time limit has been reached and determine winner
-   * Returns null if time limit not reached, or winner ID if game should end
+   * Time-limit result: 1 / 2 = winner, 'OT' = dead level (starts overtime, once), null = keep playing.
+   * Higher score wins, then higher health; equal on both means overtime (no coin flips).
    */
   public checkTimeLimit(
     settings: GameSettings,
     scores: GameScores,
     p1Health: number,
     p2Health: number
-  ): number | null {
-    if (!settings.timeLimitEnabled) {
-      return null;
-    }
+  ): 1 | 2 | 'OT' | null {
+    if (!settings.timeLimitEnabled || this.overtime) return null;
+    if (this.now() - this.gameStartTime < settings.timeLimitSeconds * 1000) return null;
 
-    const elapsed = this.now() - this.gameStartTime;
-    const timeLimit = settings.timeLimitSeconds * 1000;
-
-    if (elapsed < timeLimit) {
-      return null;
-    }
-
-    // Time expired - determine winner
-    if (scores.p1 > scores.p2) {
-      return 1;
-    } else if (scores.p2 > scores.p1) {
-      return 2;
-    } else {
-      // Tied score - use health tiebreaker
-      if (p1Health > p2Health) {
-        return 1;
-      } else if (p2Health > p1Health) {
-        return 2;
-      } else {
-        // Perfect tie - random winner
-        return Math.random() < 0.5 ? 1 : 2;
-      }
-    }
+    if (scores.p1 !== scores.p2) return scores.p1 > scores.p2 ? 1 : 2;
+    if (Math.round(p1Health) !== Math.round(p2Health)) return p1Health > p2Health ? 1 : 2;
+    this.overtime = true;
+    return 'OT';
   }
 
-  /**
-   * Update sudden death state (activate and progress)
-   * Returns updated sudden death state
-   */
-  public updateSuddenDeath(
-    settings: GameSettings,
-    deltaMultiplier: number = 1.0
-  ): SuddenDeathState {
-    if (!settings.suddenDeath) {
-      return this.suddenDeathState;
-    }
-
+  /** The ring is a pure function of match time, so host and guest agree without syncing it. */
+  public updateSuddenDeath(settings: GameSettings): SuddenDeathState {
+    if (!settings.suddenDeath) return this.suddenDeathState;
+    const { startMs, startRadius, minRadius, speedPxPerSec, warnMs } = BALANCE.ring;
     const elapsed = this.now() - this.gameStartTime;
-
-    // Activate sudden death if time reached
-    if (elapsed > Constants.SUDDEN_DEATH_TIME && !this.suddenDeathState.active) {
-      this.suddenDeathState.active = true;
-    }
-
-    // Progress sudden death inset
-    if (this.suddenDeathState.active) {
-      this.suddenDeathState.inset += Constants.SUDDEN_DEATH_INSET_SPEED * deltaMultiplier;
-    }
-
-    return this.suddenDeathState;
+    const s = this.suddenDeathState;
+    s.active = elapsed >= startMs;
+    s.warn = !s.active && elapsed >= startMs - warnMs;
+    s.radius = s.active ? Math.max(minRadius, startRadius - (speedPxPerSec * (elapsed - startMs)) / 1000) : startRadius;
+    return s;
   }
 
   /**
@@ -126,9 +92,7 @@ export class GameRulesSystem {
    */
   public reset(newStartTime: number): void {
     this.gameStartTime = newStartTime;
-    this.suddenDeathState = {
-      active: false,
-      inset: 0
-    };
+    this.suddenDeathState = { ...INITIAL_RING };
+    this.overtime = false;
   }
 }

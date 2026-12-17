@@ -21,6 +21,12 @@ export class InputManager {
     player2: { movement: Vector.zero(), active: false },
   };
 
+  // Twin-stick: right stick aims independently of movement (per-device preference, set by the mobile UI)
+  public twinStick = false;
+  private aimStick: Record<1 | 2, Vector | null> = { 1: null, 2: null };
+  // DASH / MINE touch buttons per player slot
+  private extraButtons = { dash: { 1: false, 2: false }, mine: { 1: false, 2: false } };
+
   // Shoot button state (for mobile)
   private shootButtonState: {
     player1: boolean;
@@ -34,7 +40,7 @@ export class InputManager {
     this.keyboardState.set(e.code, true);
 
     // Prevent default for game keys
-    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter'].includes(e.code)) {
+    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter', 'Slash'].includes(e.code)) {
       e.preventDefault();
     }
   };
@@ -81,6 +87,10 @@ export class InputManager {
     if (this.shootButtonState.player1) {
       state['Space'] = true;
     }
+    if (this.extraButtons.dash[1]) state['ShiftLeft'] = true;
+    if (this.extraButtons.mine[1]) state['KeyE'] = true;
+    if (this.extraButtons.dash[2]) state['ShiftRight'] = true;
+    if (this.extraButtons.mine[2]) state['Slash'] = true;
 
     // Synthesize virtual key states from joystick input for Player 2 (Arrows + Enter)
     if (this.joystickData.player2.active) {
@@ -96,6 +106,28 @@ export class InputManager {
     }
 
     return state;
+  }
+
+  setAimStick(slot: 1 | 2, v: Vector | null): void {
+    this.aimStick[slot] = v && v.mag() > Constants.INPUT_DEADZONE ? v : null;
+  }
+
+  getAimStick(slot: 1 | 2): Vector | null {
+    return this.aimStick[slot];
+  }
+
+  /** Touch move stick direction when tilted past the deadzone, else null. */
+  getTouchMove(slot: 1 | 2): Vector | null {
+    const j = slot === 1 ? this.joystickData.player1 : this.joystickData.player2;
+    return j.active && j.movement.mag() > Constants.INPUT_DEADZONE ? j.movement : null;
+  }
+
+  setDashButton(slot: 1 | 2, pressed: boolean): void {
+    this.extraButtons.dash[slot] = pressed;
+  }
+
+  setMineButton(slot: 1 | 2, pressed: boolean): void {
+    this.extraButtons.mine[slot] = pressed;
   }
 
   // Mobile joystick methods

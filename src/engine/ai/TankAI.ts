@@ -6,6 +6,7 @@ import { Wall } from '../entities/Wall';
 import { PowerUp } from '../entities/PowerUp';
 import { Constants } from '../utils/Constants';
 import { Hazard } from '../entities/Hazard';
+import { Mine } from '../entities/Mine';
 import { PathFinding } from './behaviors/PathFinding';
 import { AimingSystem, AIDifficulty } from './behaviors/AimingSystem';
 
@@ -14,6 +15,8 @@ export interface AIInput {
   shoot: boolean;
   chargeLevel: number;
   targetAngle?: number;
+  dash?: boolean;
+  dropMine?: boolean;
 }
 
 type AIState = 'idle' | 'chase' | 'attack' | 'evade' | 'collect' | 'patrol';
@@ -65,6 +68,9 @@ export class TankAI {
       case 'hard':
         this.reactionDelay = 3;
         break;
+      case 'expert':
+        this.reactionDelay = 0;
+        break;
     }
   }
 
@@ -76,8 +82,8 @@ export class TankAI {
     crates: Wall[],
     powerups: PowerUp[],
     hazards: Hazard[],
-    suddenDeathActive: boolean,
-    suddenDeathInset: number
+    ringRadius: number | null,
+    mines: Mine[] = []
   ): AIInput {
     // Update pathfinding grid
     this.pathFinding.updateGridWithHazards(walls, crates, hazards);
@@ -97,9 +103,19 @@ export class TankAI {
       crates,
       powerups,
       hazards,
-      suddenDeathActive,
-      suddenDeathInset
+      ringRadius,
+      mines
     );
+
+    // Avoid mines (every level but easy): push the move away from any mine that is close
+    if (this.difficulty !== 'easy') {
+      for (const m of mines) {
+        const away = aiTank.pos.sub(new Vector(m.x, m.y));
+        if (away.mag() < 80) input.movement = input.movement.add(away.normalize().mult(1.5)).normalize();
+      }
+    }
+    // Expert lays a mine when the player is close and it has one
+    if (this.difficulty === 'expert' && aiTank.mines > 0 && aiTank.pos.distanceTo(playerTank.pos) < 220) input.dropMine = true;
 
     return input;
   }
@@ -112,18 +128,23 @@ export class TankAI {
     crates: Wall[],
     powerups: PowerUp[],
     hazards: Hazard[],
-    suddenDeathActive: boolean,
-    suddenDeathInset: number
+    ringRadius: number | null,
+    _mines: Mine[]
   ): AIInput {
-    // Priority 1: Evade incoming bullets
-    const dangerousBullet = this.findDangerousBullet(aiTank, bullets);
-    if (dangerousBullet) {
-      return this.evadeBullet(aiTank, dangerousBullet);
+    // Priority 1: Evade incoming bullets (expert: predicted closest approach, sidestep + dash)
+    if (this.difficulty === 'expert') {
+      const dodge = this.expertDodge(aiTank, bullets, walls, crates);
+      if (dodge) return dodge;
+    } else {
+      const dangerousBullet = this.findDangerousBullet(aiTank, bullets);
+      if (dangerousBullet) {
+        return this.evadeBullet(aiTank, dangerousBullet);
+      }
     }
 
     // Priority 2: Escape sudden death zone
-    if (suddenDeathActive) {
-      const escapeMove = this.escapeSuddenDeath(aiTank, suddenDeathInset);
+    if (ringRadius !== null) {
+      const escapeMove = this.escapeSuddenDeath(aiTank, ringRadius);
       if (escapeMove) {
         return { movement: escapeMove, shoot: false, chargeLevel: 0, targetAngle: undefined };
       }
@@ -140,7 +161,7 @@ export class TankAI {
   }
 
   private findDangerousBullet(aiTank: Tank, bullets: Bullet[]): Bullet | null {
-    const dangerRadius = this.difficulty === 'hard' ? 150 : this.difficulty === 'medium' ? 100 : 60;
+    const dangerRadius = this.difficulty === 'hard' || this.difficulty === 'expert' ? 150 : this.difficulty === 'medium' ? 100 : 60;
 
     for (const bullet of bullets) {
       if (bullet.ownerId === aiTank.id) continue;
@@ -206,39 +227,54 @@ export class TankAI {
     return { movement: evadeDir, shoot: false, chargeLevel: 0, targetAngle: undefined };
   }
 
-  private escapeSuddenDeath(aiTank: Tank, inset: number): Vector | null {
-    const margin = inset + 50;
-    let escapeDir = Vector.zero();
-    let needsEscape = false;
+  private escapeSuddenDeath(aiTank: Tank, radius: number): Vector | null {
+    const center = new Vector(Constants.GAME_WIDTH / 2, Constants.GAME_HEIGHT / 2);
+    return aiTank.pos.distanceTo(center) > radius - 60 ? center.sub(aiTank.pos).normalize() : null;
+  }
 
-    if (aiTank.pos.x < margin) {
-      escapeDir = escapeDir.add(new Vector(1, 0));
-      needsEscape = true;
+  /**
+   * Expert dodge: for each enemy bullet find the closest approach over the next ~0.75 s (straight line,
+   * ignoring bounces). If it would clip us, step sideways away from the line, and dash when it is imminent.
+   */
+  private expertDodge(aiTank: Tank, bullets: Bullet[], walls: Wall[], crates: Wall[]): AIInput | null {
+    let best: { t: number; c: Vector; dir: Vector } | null = null;
+    for (const b of bullets) {
+      if (b.ownerId === aiTank.id) continue;
+      const p = b.pos.sub(aiTank.pos);
+      const vv = b.vel.x * b.vel.x + b.vel.y * b.vel.y;
+      const t = Math.max(0, Math.min(45, -(p.x * b.vel.x + p.y * b.vel.y) / vv));
+      const c = p.add(b.vel.mult(t));
+      if (c.mag() < 26 + b.radius && (!best || t < best.t)) best = { t, c, dir: b.vel.normalize() };
     }
-    if (aiTank.pos.x > Constants.GAME_WIDTH - margin) {
-      escapeDir = escapeDir.add(new Vector(-1, 0));
-      needsEscape = true;
-    }
-    if (aiTank.pos.y < margin) {
-      escapeDir = escapeDir.add(new Vector(0, 1));
-      needsEscape = true;
-    }
-    if (aiTank.pos.y > Constants.GAME_HEIGHT - margin) {
-      escapeDir = escapeDir.add(new Vector(0, -1));
-      needsEscape = true;
-    }
+    if (!best) return null;
 
-    return needsEscape ? escapeDir.normalize() : null;
+    // Sideways = perpendicular to the bullet, away from where it would pass; ties pick the open side
+    const perp = new Vector(-best.dir.y, best.dir.x);
+    let sign = best.c.x * perp.x + best.c.y * perp.y > 0 ? -1 : 1;
+    const open = (sg: number) => {
+      const q = aiTank.pos.add(perp.mult(sg * 45));
+      return q.x > 30 && q.x < Constants.GAME_WIDTH - 30 && q.y > 30 && q.y < Constants.GAME_HEIGHT - 30 &&
+        ![...walls, ...crates.filter((c) => c.active)].some((w) => q.x + 16 > w.x && q.x - 16 < w.x + w.w && q.y + 16 > w.y && q.y - 16 < w.y + w.h);
+    };
+    if (!open(sign)) sign = -sign;
+    return {
+      movement: perp.mult(sign),
+      shoot: false,
+      chargeLevel: 0,
+      targetAngle: undefined,
+      dash: best.t < 14 && aiTank.dashCd === 0,
+    };
   }
 
   private findBestPowerUp(aiTank: Tank, powerups: PowerUp[], playerTank: Tank): PowerUp | null {
     if (powerups.length === 0) return null;
 
-    const searchRadius = this.difficulty === 'hard' ? 400 : this.difficulty === 'medium' ? 250 : 150;
+    const searchRadius = this.difficulty === 'expert' ? 450 : this.difficulty === 'hard' ? 400 : this.difficulty === 'medium' ? 250 : 150;
     let best: PowerUp | null = null;
     let bestScore = -Infinity;
 
     for (const powerup of powerups) {
+      if (powerup.spawnTimer > 0) continue; // still telegraphing
       const distance = aiTank.pos.distanceTo(powerup.pos);
       if (distance > searchRadius) continue;
 
@@ -257,7 +293,17 @@ export class TankAI {
           break;
         case 'SHOTGUN':
         case 'LASER':
+        case 'SPREAD':
           if (aiTank.currentWeapon === 'NORMAL') score += 60;
+          break;
+        case 'BOUNCE':
+          score += 20;
+          break;
+        case 'MINE':
+          if (aiTank.mines === 0) score += 40;
+          break;
+        case 'CLOAK':
+          score += 30;
           break;
       }
 
@@ -291,6 +337,7 @@ export class TankAI {
       case 'medium':
         return distance < 200 || (powerup.type === 'HEALTH' && aiTank.health < 70);
       case 'hard':
+      case 'expert':
         return true;
     }
   }
@@ -338,8 +385,9 @@ export class TankAI {
     const aimResult = this.aimingSystem.calculateAim(aiTank, playerTank, walls, crates);
 
     // Determine optimal range based on difficulty
-    const optimalMin = this.difficulty === 'hard' ? 150 : 200;
-    const optimalMax = this.difficulty === 'hard' ? 350 : 300;
+    const sharp = this.difficulty === 'hard' || this.difficulty === 'expert';
+    const optimalMin = sharp ? 150 : 200;
+    const optimalMax = sharp ? 350 : 300;
 
     let movement = Vector.zero();
 
@@ -407,7 +455,7 @@ export class TankAI {
   }
 
   // Convert AI input to virtual keyboard state
-  getVirtualKeyState(input: AIInput, controls: { up: string; down: string; left: string; right: string; shoot: string }): { [key: string]: boolean } {
+  getVirtualKeyState(input: AIInput, controls: { up: string; down: string; left: string; right: string; shoot: string; dash: string; mine: string }): { [key: string]: boolean } {
     const keys: { [key: string]: boolean } = {};
     const threshold = 0.3;
 
@@ -416,6 +464,8 @@ export class TankAI {
     if (input.movement.x < -threshold) keys[controls.left] = true;
     if (input.movement.x > threshold) keys[controls.right] = true;
     if (input.shoot) keys[controls.shoot] = true;
+    if (input.dash) keys[controls.dash] = true;
+    if (input.dropMine) keys[controls.mine] = true;
 
     return keys;
   }

@@ -20,9 +20,43 @@ interface MobileControlsProps {
   p1ChargeLevel?: number;
   p2ChargeLevel?: number;
   isOnlineMode?: boolean;
+  // Single-player extras: dash / mine buttons and the optional twin-stick aim stick
+  onDashStart?: () => void;
+  onDashEnd?: () => void;
+  onMineStart?: () => void;
+  onMineEnd?: () => void;
+  onAimMove?: (vector: Vector) => void;
+  onAimEnd?: () => void;
+  dashReady?: boolean;
+  hasMine?: boolean;
+  twinStick?: boolean;
+  onToggleTwinStick?: () => void;
   singlePlayer?: boolean;
   localPlayer?: 1 | 2;
   children?: ReactNode;
+}
+
+/** Small round hold-button (DASH / MINE). Pointer events cover touch and mouse. */
+function HoldButton({ label, color, size = 52, dim = false, onStart, onEnd }: {
+  label: string; color: string; size?: number; dim?: boolean; onStart?: () => void; onEnd?: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      className="rounded-full font-bold text-[10px] uppercase tracking-wider touch-none select-none"
+      style={{
+        width: size, height: size, color: dim ? '#666' : color, background: 'rgba(0,0,0,0.6)',
+        border: `2px solid ${dim ? '#555' : color}`, boxShadow: dim ? 'none' : `0 0 10px ${color}55`,
+      }}
+      onPointerDown={(e) => { e.preventDefault(); onStart?.(); }}
+      onPointerUp={() => onEnd?.()}
+      onPointerCancel={() => onEnd?.()}
+      onPointerLeave={() => onEnd?.()}
+    >
+      {label}
+    </button>
+  );
 }
 
 export default function MobileControls({
@@ -39,6 +73,16 @@ export default function MobileControls({
   p1ChargeLevel = 0,
   p2ChargeLevel = 0,
   isOnlineMode = false,
+  onDashStart,
+  onDashEnd,
+  onMineStart,
+  onMineEnd,
+  onAimMove,
+  onAimEnd,
+  dashReady = true,
+  hasMine = false,
+  twinStick = false,
+  onToggleTwinStick,
   singlePlayer,
   localPlayer = 1,
   children,
@@ -64,6 +108,26 @@ export default function MobileControls({
     const onLocalShootEnd = isP2Local ? onP2ShootEnd : onP1ShootEnd;
     const localReloading = isP2Local ? p2Reloading : p1Reloading;
     const localChargeLevel = isP2Local ? p2ChargeLevel : p1ChargeLevel;
+    // DASH (+ MINE while carrying one) and, in twin-stick mode, a second stick that aims
+    const actions = (
+      <div className="flex flex-col items-center gap-2">
+        {hasMine && <HoldButton label="MINE" color="#ff3333" size={44} onStart={onMineStart} onEnd={onMineEnd} />}
+        <HoldButton label="DASH" color={localColor} dim={!dashReady} onStart={onDashStart} onEnd={onDashEnd} />
+      </div>
+    );
+    const aimStick = twinStick && onAimMove && onAimEnd ? (
+      <Joystick size={88} color={localColor} playerLabel="AIM" onMove={onAimMove} onRelease={onAimEnd} />
+    ) : null;
+    const twinToggle = onToggleTwinStick ? (
+      <button
+        type="button"
+        onClick={onToggleTwinStick}
+        className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded border"
+        style={{ color: twinStick ? localColor : '#888', borderColor: twinStick ? localColor : '#444' }}
+      >
+        {twinStick ? 'Twin stick: on' : 'Twin stick: off'}
+      </button>
+    ) : null;
 
     if (orientation === 'portrait') {
       return (
@@ -84,14 +148,21 @@ export default function MobileControls({
               onMove={onLocalMove}
               onRelease={onLocalMoveEnd}
             />
-            <ShootButton
-              size={80}
-              color={localColor}
-              onShootStart={onLocalShootStart}
-              onShootEnd={onLocalShootEnd}
-              isReloading={localReloading}
-              chargeLevel={localChargeLevel}
-            />
+            <div className="flex items-center gap-3">
+              {aimStick}
+              {actions}
+              <div className="flex flex-col items-center gap-1">
+                <ShootButton
+                  size={80}
+                  color={localColor}
+                  onShootStart={onLocalShootStart}
+                  onShootEnd={onLocalShootEnd}
+                  isReloading={localReloading}
+                  chargeLevel={localChargeLevel}
+                />
+                {twinToggle}
+              </div>
+            </div>
           </div>
         </div>
       );
@@ -119,21 +190,26 @@ export default function MobileControls({
         {children}
 
         <div
-          className="shrink-0 flex items-center justify-center touch-none"
+          className="shrink-0 flex flex-col items-center justify-center gap-2 touch-none"
           style={{
             width: '128px',
             background: 'linear-gradient(to left, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
             borderLeft: `1px solid ${localColor}4d`,
           }}
         >
-          <ShootButton
-            size={80}
-            color={localColor}
-            onShootStart={onLocalShootStart}
-            onShootEnd={onLocalShootEnd}
-            isReloading={localReloading}
-            chargeLevel={localChargeLevel}
-          />
+          {aimStick}
+          <div className="flex items-center gap-2">
+            {actions}
+            <ShootButton
+              size={64}
+              color={localColor}
+              onShootStart={onLocalShootStart}
+              onShootEnd={onLocalShootEnd}
+              isReloading={localReloading}
+              chargeLevel={localChargeLevel}
+            />
+          </div>
+          {twinToggle}
         </div>
       </div>
     );

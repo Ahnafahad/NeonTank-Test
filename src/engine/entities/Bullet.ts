@@ -2,6 +2,7 @@
 import { Vector } from '../utils/Vector';
 import { Wall } from './Wall';
 import { Constants, MAX_BOUNCES } from '../utils/Constants';
+import { BALANCE } from '../utils/Balance';
 
 export type BulletType = 'NORMAL' | 'CHARGE' | 'SHOTGUN' | 'LASER';
 
@@ -27,30 +28,26 @@ export class Bullet {
   public isPredicted: boolean = false;
   public predictionId?: string;
 
-  constructor(x: number, y: number, angle: number, ownerColor: string, ownerId: number, type: BulletType = 'NORMAL') {
+  public life = 0; // frames left; 0 = unlimited (shotgun pellets expire)
+
+  constructor(
+    x: number, y: number, angle: number, ownerColor: string, ownerId: number,
+    type: BulletType = 'NORMAL', opts: { damage?: number; extraBounces?: number } = {}
+  ) {
     this.pos = new Vector(x, y);
 
-    let speed: number = Constants.BULLET_SPEED;
-    if (type === 'LASER') speed = Constants.LASER_SPEED;
-    if (type === 'CHARGE') speed = Constants.CHARGE_BULLET_SPEED;
+    const stats = BALANCE.bullet[type];
+    this.vel = new Vector(Math.cos(angle) * stats.speed, Math.sin(angle) * stats.speed);
 
-    this.vel = new Vector(Math.cos(angle) * speed, Math.sin(angle) * speed);
-
-    this.radius = type === 'CHARGE' ? Constants.CHARGE_BULLET_RADIUS : Constants.BULLET_RADIUS;
+    this.radius = stats.radius;
     this.color = ownerColor;
     this.ownerId = ownerId;
     this.id = `${ownerId}-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
     this.active = true;
     this.type = type;
-
-    this.damage = Constants.BULLET_DAMAGE;
-    if (type === 'CHARGE') this.damage = Constants.CHARGE_DAMAGE;
-    if (type === 'SHOTGUN') this.damage = Constants.SHOTGUN_DAMAGE;
-    if (type === 'LASER') this.damage = Constants.LASER_DAMAGE;
-
-    this.bounces = MAX_BOUNCES;
-    if (type === 'CHARGE') this.bounces = 0; // Charge shot breaks on impact
-    if (type === 'LASER') this.bounces = 0;
+    this.damage = opts.damage ?? stats.damage;
+    this.life = stats.life;
+    this.bounces = (stats.bounces < 0 ? MAX_BOUNCES : stats.bounces) + (opts.extraBounces ?? 0);
   }
 
   // Configure trail settings
@@ -70,6 +67,10 @@ export class Bullet {
     }
 
     this.pos = this.pos.add(this.vel);
+    if (this.life > 0 && --this.life === 0) {
+      this.active = false;
+      return;
+    }
 
     // Boundary collisions (Ricochet)
     if (this.pos.x < 0 || this.pos.x > Constants.GAME_WIDTH) {
