@@ -1,6 +1,9 @@
 // Wall/Obstacle class (extracted from HTML lines 398-434)
 import { Constants } from '../utils/Constants';
 
+/** Walls then crates as one indexed list, so hot loops avoid `[...walls, ...crates]` allocations. */
+export const coverAt = (walls: Wall[], crates: Wall[], i: number): Wall => (i < walls.length ? walls[i] : crates[i - walls.length]);
+
 export class Wall {
   public x: number;
   public y: number;
@@ -23,7 +26,8 @@ export class Wall {
     this.id = id || `wall-${x}-${y}-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
   }
 
-  draw(ctx: CanvasRenderingContext2D): void {
+  /** `blur` false: cheap double-stroke halo instead of shadowBlur (used for crates, which are redrawn every frame). */
+  draw(ctx: CanvasRenderingContext2D, blur = true): void {
     if (!this.active) return;
 
     if (this.destructible) {
@@ -34,9 +38,17 @@ export class Wall {
       ctx.strokeStyle = '#444';
     }
 
-    ctx.shadowBlur = 10;
-    ctx.shadowColor = this.destructible ? '#d68c24' : '#444';
+    if (blur) {
+      ctx.shadowBlur = 10;
+      ctx.shadowColor = this.destructible ? '#d68c24' : '#444';
+    }
     ctx.fillRect(this.x, this.y, this.w, this.h);
+    if (!blur) {
+      ctx.globalAlpha = 0.25;
+      ctx.lineWidth = 7;
+      ctx.strokeRect(this.x, this.y, this.w, this.h);
+      ctx.globalAlpha = 1;
+    }
     ctx.lineWidth = 2;
     ctx.strokeRect(this.x, this.y, this.w, this.h);
 

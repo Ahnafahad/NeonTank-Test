@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx tsx scripts/check-netcodec.ts
+      - run: npx tsx scripts/check-api.ts
+      - run: npx tsx scripts/check-maps.ts
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      # The smoke test signals through the public PeerJS cloud, which CI cannot control: report, don't block.
+      - name: P2P smoke (non-blocking)
+        continue-on-error: true
+        run: |
+          npm start &
+          for i in $(seq 1 60); do curl -sf http://localhost:3000 >/dev/null && break; sleep 1; done
+          node scripts/p2p-smoke.mjs

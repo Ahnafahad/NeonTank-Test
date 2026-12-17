@@ -24,7 +24,7 @@ export const MSG_SNAPSHOT = 1;
 export const MSG_INPUT = 2;
 // Bump on ANY wire-format or gameplay-protocol change. Byte 1 of every binary message, and
 // `ver` in ctrl ready/start, so an old tab against a new deploy gets "Reload to update".
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 // Hard caps keep the worst-case snapshot well inside the scratch buffer (~11 KB) and bound decode loops.
 export const MAX_BULLETS = 256;

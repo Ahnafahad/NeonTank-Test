@@ -2,7 +2,7 @@
 import { Vector } from '../utils/Vector';
 import { Tank } from '../entities/Tank';
 import { Bullet } from '../entities/Bullet';
-import { Wall } from '../entities/Wall';
+import { Wall, coverAt } from '../entities/Wall';
 import { PowerUp } from '../entities/PowerUp';
 import { Constants } from '../utils/Constants';
 import { Hazard } from '../entities/Hazard';
@@ -254,7 +254,7 @@ export class TankAI {
     const open = (sg: number) => {
       const q = aiTank.pos.add(perp.mult(sg * 45));
       return q.x > 30 && q.x < Constants.GAME_WIDTH - 30 && q.y > 30 && q.y < Constants.GAME_HEIGHT - 30 &&
-        ![...walls, ...crates.filter((c) => c.active)].some((w) => q.x + 16 > w.x && q.x - 16 < w.x + w.w && q.y + 16 > w.y && q.y - 16 < w.y + w.h);
+        !this.coverHit(walls, crates, q.x, q.y, 16);
     };
     if (!open(sign)) sign = -sign;
     return {
@@ -470,8 +470,16 @@ export class TankAI {
     return keys;
   }
 
+  /** Does a box of half-size r at (x,y) overlap any active wall or crate? (allocation-free) */
+  private coverHit(walls: Wall[], crates: Wall[], x: number, y: number, r: number): boolean {
+    for (let i = 0, n = walls.length + crates.length; i < n; i++) {
+      const w = coverAt(walls, crates, i);
+      if (w.active && x + r > w.x && x - r < w.x + w.w && y + r > w.y && y - r < w.y + w.h) return true;
+    }
+    return false;
+  }
+
   private canMoveDirectly(from: Vector, to: Vector, walls: Wall[], crates: Wall[], hazards: Hazard[]): boolean {
-    const allObstacles: any[] = [...walls, ...crates.filter(c => c.active), ...hazards];
     const direction = to.sub(from).normalize();
     const distance = from.distanceTo(to);
     const steps = Math.ceil(distance / 20); // Check every 20 pixels
@@ -479,19 +487,9 @@ export class TankAI {
 
     for (let i = 1; i < steps; i++) {
       const checkPos = from.add(direction.mult(i * 20));
-      for (const obstacle of allObstacles) {
-        // Check implicit w/h or explicit
-        const ow = obstacle.w;
-        const oh = obstacle.h;
-
-        if (
-          checkPos.x + tankRadius > obstacle.x &&
-          checkPos.x - tankRadius < obstacle.x + ow &&
-          checkPos.y + tankRadius > obstacle.y &&
-          checkPos.y - tankRadius < obstacle.y + oh
-        ) {
-          return false;
-        }
+      if (this.coverHit(walls, crates, checkPos.x, checkPos.y, tankRadius)) return false;
+      for (const h of hazards) {
+        if (checkPos.x + tankRadius > h.x && checkPos.x - tankRadius < h.x + h.w && checkPos.y + tankRadius > h.y && checkPos.y - tankRadius < h.y + h.h) return false;
       }
     }
     return true;

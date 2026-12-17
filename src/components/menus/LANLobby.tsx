@@ -9,6 +9,8 @@ import { toast } from '../Toasts';
 import QRCode from 'qrcode';
 import { useServerConfig } from '../../hooks/useServerConfig';
 import { useSettingsStore } from '../../store/useSettingsStore';
+import { track } from '@vercel/analytics';
+import { MapPicker } from '../MapPicker';
 import { listRooms, heartbeatRoom, deleteRoom, quickMatch, sendConnectionLog, type PublicRoom } from '../../lib/api';
 
 interface LANLobbyProps {
@@ -310,10 +312,11 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
     if (!startedRef.current) {
       startedRef.current = true;
       releaseConnection(); // the game takes over the live connection
+      track('mode_started', { mode: mode === 'quick' ? 'quickmatch' : 'online' });
       if (state.role === 'host') onGameStart(true, getServer(), null);
-      else if (state.role === 'guest') onGameStart(false, null, getClient());
+      else if (state.role === 'guest') { track('join', { ok: true }); onGameStart(false, null, getClient()); }
     }
-  }, [countdown, state.role, onGameStart, getServer, getClient, releaseConnection]);
+  }, [countdown, state.role, mode, onGameStart, getServer, getClient, releaseConnection]);
 
   const resetLocal = () => {
     hasCalledReadyRef.current = false;
@@ -368,7 +371,11 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   const failedMessage = state.error || (state.status === 'disconnected' ? 'Connection lost. The host left or your network dropped.' : 'Something went wrong.');
 
   useEffect(() => {
-    if (failed) setLogOpen(true);
+    if (failed) {
+      setLogOpen(true);
+      if (state.role === 'guest') track('join', { ok: false });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [failed]);
 
   useEffect(() => {
@@ -473,6 +480,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
               </div>
               {state.guestId && state.latency > 0 && <div className="text-green-500 text-sm mt-2">Ping: {state.latency}ms</div>}
               {state.error && <div role="alert" className="mt-3 text-red-300 text-sm text-center">{state.error}</div>}
+              {!state.guestId && <MapPicker className="mt-3" />}
               {cfg.turso && !state.guestId && (
                 <label className="mt-3 flex items-center gap-2 text-sm text-gray-300 cursor-pointer">
                   <input type="checkbox" data-testid="public-room" checked={isPublic} onChange={(e) => setIsPublic(e.target.checked)} className="w-4 h-4 accent-cyan-400" />

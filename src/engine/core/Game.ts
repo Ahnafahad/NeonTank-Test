@@ -7,7 +7,7 @@ import { PowerUp, POWERUP_TYPES } from '../entities/PowerUp';
 import { Mine } from '../entities/Mine';
 import { SweepLaser, type Pad } from '../entities/MapGadgets';
 import { MapGenerator, chooseSpawns } from '../map/MapGenerator';
-import type { MapVariant } from '../map/MapPresets';
+import { isMapVariant, resolveVariant, MAP_NAMES } from '../map/MapPresets';
 import { BALANCE } from '../utils/Balance';
 import { Vector } from '../utils/Vector';
 import { Wall } from '../entities/Wall';
@@ -17,43 +17,15 @@ import { Fx, COUNTDOWN_TICKS, END_BEAT_MS } from '../fx/Fx';
 import { sfx } from '../fx/Sfx';
 import { InputManager } from './InputManager';
 import { TankAI, AIDifficulty } from '../ai';
-import { NetworkManager } from '../multiplayer/NetworkManager';
 import { GameRulesSystem } from '../systems/GameRulesSystem';
 import { RenderSystem } from '../systems/RenderSystem';
 import { EntitySystem } from '../systems/EntitySystem';
-import type { GameStateSnapshot, SerializedTank } from '@/lib/socket/events';
 import type { LANNetworkManager } from '../multiplayer/LANNetworkManager';
 import { mulberry32 } from '../utils/seededRandom';
 import { encodeSnapshot, type NetBullet, type NetMine, type NetInput, type NetSnapshot, type NetTank } from '../multiplayer/netcodec';
 
-export type GameMode = 'local' | 'ai' | 'online' | 'lan';
+export type GameMode = 'local' | 'ai' | 'lan';
 export type GameState = 'menu' | 'playing' | 'paused' | 'gameover';
-
-// Client-side prediction state
-interface PredictedState {
-  timestamp: number;
-  sequenceNumber: number;
-  position: { x: number; y: number };
-  angle: number;
-  velocity: { x: number; y: number };
-  health: number;
-  ammo: number;
-  chargeLevel: number;
-}
-
-// Remote player interpolation state
-interface RemotePlayerState {
-  fromState: SerializedTank;
-  toState: SerializedTank;
-  startTime: number;
-  duration: number;
-}
-
-// Server state buffer for interpolation
-interface BufferedServerState {
-  state: GameStateSnapshot;
-  receivedTime: number;
-}
 
 export interface GameSettings {
   // Existing features
@@ -123,7 +95,6 @@ export class Game {
   private tankAI: TankAI | null = null;
   private aiPassive = false; // learn-as-you-play: the AI stands still (and can't lose) until the intro ends
   private introPowerUp: PowerUp | null = null;
-  private networkManager: NetworkManager | null = null;
   private lanNetworkManager: LANNetworkManager | null = null;
   private assignedTankId: number | null = null;
   private gameRulesSystem!: GameRulesSystem;
@@ -176,6 +147,7 @@ export class Game {
   private simTicks = 0;
   private rng: () => number;
   private seed = 0;
+  public mapName = ''; // resolved arena name (for 'rotate' too), shown at match start
   private nextNetId = 1;
   private lastWinner: 1 | 2 | null = null;
   private seriesOver = false; // the round that just ended decided the series
@@ -198,33 +170,20 @@ export class Game {
   private netBullets = new Map<number, Bullet>();
   private netPowerups = new Map<number, PowerUp>();
   private netMines = new Map<number, Mine>();
+  private stamp = 0;
+  private scratchBullets: Bullet[] = [];
+  private scratchPowerups: PowerUp[] = [];
+  private scratchMines: Mine[] = [];
+  private pruneStale = (v: { netStamp: number }, id: number, m: Map<number, unknown>): void => {
+    if (v.netStamp !== this.stamp) m.delete(id);
+  };
   private static readonly INTERP_DELAY_MS = 100;
   private static readonly SENTINEL_TIMER = 99999; // "effect active" for snapshot-driven flags
-
-  // Client-side prediction & reconciliation
-  private predictionHistory: PredictedState[] = [];
-  private readonly MAX_PREDICTION_HISTORY = 60; // Keep last 60 states (1 second at 60fps)
-  private remotePlayerState: RemotePlayerState | null = null;
-  private serverStateBuffer: BufferedServerState[] = [];
-  private readonly MIN_INTERPOLATION_DELAY = 15; // Minimum buffer (ms) - ~1 tick at 60Hz
-  private readonly MAX_INTERPOLATION_DELAY = 50; // Maximum buffer (ms) - ~3 ticks at 60Hz
-  private interpolationDelay = 20; // Dynamic interpolation delay (starts at 1.2 ticks at 60Hz), 0 for LAN
-  private jitterSamples: number[] = []; // Track jitter over time
-  private readonly MAX_JITTER_SAMPLES = 60; // 1 second at 60fps
-  private lastStateReceivedTime = 0; // Track when states arrive
-  private readonly MAX_BUFFER_SIZE = 10; // Keep last 10 server states
-  private lastServerState: GameStateSnapshot | null = null;
-  private readonly RECONCILIATION_THRESHOLD_SMOOTH = 5; // Smooth correction for small errors (pixels) - tighter for Valorant-level precision
-  private readonly RECONCILIATION_THRESHOLD_SNAP = 200; // Instant snap only for major desync (pixels) - more forgiving to reduce rubber-banding
-  // Dead reckoning
-  private remotePlayerVelocity = { x: 0, y: 0 }; // Track remote player velocity
-  private readonly MAX_EXTRAPOLATION_TIME = 100; // Max time to extrapolate (ms)
 
   constructor(
     canvas: HTMLCanvasElement,
     mode: GameMode = 'local',
     settings?: Partial<GameSettings>,
-    networkManager?: NetworkManager,
     lanNetworkManager?: LANNetworkManager,
     seed?: number // shared match seed (P2P): same value on host and guest
   ) {
@@ -291,13 +250,6 @@ export class Game {
       this.tankAI = new TankAI(this.settings.aiDifficulty);
     }
 
-    // Setup network manager for online mode
-    if (this.mode === 'online' && networkManager) {
-      this.networkManager = networkManager;
-      this.assignedTankId = networkManager.getAssignedTankId();
-      this.setupNetworkCallbacks();
-    }
-
     // Setup LAN network manager for LAN mode
     if (this.mode === 'lan' && lanNetworkManager) {
       this.lanNetworkManager = lanNetworkManager;
@@ -348,23 +300,8 @@ export class Game {
     let p1Controls: TankControls;
     let p2Controls: TankControls;
 
-    if (this.mode === 'online' && this.assignedTankId && this.settings.localPlayerControls) {
-      // Online mode: assign based on user choice and tank assignment
-      const localControls = this.settings.localPlayerControls === 'wasd' ? wasdControls : arrowControls;
-      const remoteControls = this.settings.localPlayerControls === 'wasd' ? arrowControls : wasdControls;
-
-      if (this.assignedTankId === 1) {
-        p1Controls = localControls;  // Local player is red tank
-        p2Controls = remoteControls; // Remote player is blue tank
-      } else {
-        p1Controls = remoteControls; // Remote player is red tank
-        p2Controls = localControls;  // Local player is blue tank
-      }
-    } else {
-      // Local/AI mode: default assignment
-      p1Controls = wasdControls;
-      p2Controls = arrowControls;
-    }
+    p1Controls = wasdControls;
+    p2Controls = arrowControls;
 
     // P2P guest drives its own (blue) tank with WASD + Space on its own machine
     if (this.mode === 'lan' && this.lanNetworkManager && !this.lanNetworkManager.isHost()) {
@@ -394,17 +331,9 @@ export class Game {
     this.pads = [];
     this.lasers = [];
 
-    // In ONLINE mode, the server is authoritative for all entities
-    // Client receives map data from server, don't create local copies with mismatched IDs
-    // LAN mode works differently - host creates map locally, guest receives state from host
-    if (this.mode === 'online') {
-      return; // Server will send all entities with their IDs
-    }
-
     // Same seed + mapVariant on both peers -> identical walls, crates, hazards, pads, lasers and spawns
-    const variant = (['classic', 'maze', 'open', 'fortress', 'random'] as const).includes(this.settings.mapVariant as MapVariant)
-      ? (this.settings.mapVariant as MapVariant)
-      : 'classic';
+    const variant = resolveVariant(isMapVariant(this.settings.mapVariant) ? this.settings.mapVariant : 'classic', this.seed);
+    this.mapName = MAP_NAMES[variant];
     const map = new MapGenerator(this.seed).generateMap(variant);
     this.walls = map.walls;
     this.crates = this.settings.destructibleCrates ? map.crates : [];
@@ -424,27 +353,6 @@ export class Game {
       powerup.spawnTimer = BALANCE.telegraphFrames; // 2 s telegraph before it can be taken
       this.powerups.push(powerup);
     }
-  }
-
-  private setupNetworkCallbacks(): void {
-    if (!this.networkManager) return;
-
-    this.networkManager.setCallbacks({
-      onGameState: (state: GameStateSnapshot) => {
-        this.applyServerState(state);
-      },
-      onRoundOver: (round, winner, scores) => {
-        this.roundWinner = winner;
-        // Force new object reference for React state comparison
-        this.scores = {
-          p1: scores.p1,
-          p2: scores.p2
-        };
-      },
-      onRoundStart: (roundNumber) => {
-        this.roundWinner = null;
-      },
-    });
   }
 
   // ---------------------------------------------------------------------------------
@@ -658,11 +566,13 @@ export class Game {
     this.p1.pos.y = this.lerp(ra.y, rb.y, k);
     this.p1.angle = this.lerpAngle(ra.rot, rb.rot, k);
 
-    const before = new Map(a.s.bullets.map((x) => [x.id, x]));
-    const seen = new Set<number>();
-    const bullets: Bullet[] = [];
+    // No per-frame allocation: scratch arrays are reused and stale entities are pruned by frame stamp
+    const stamp = ++this.stamp;
+    const bullets = this.scratchBullets;
+    bullets.length = 0;
     for (const nb of b.s.bullets) {
-      const pa = before.get(nb.id);
+      let pa: NetBullet | undefined;
+      for (const x of a.s.bullets) if (x.id === nb.id) { pa = x; break; }
       const x = pa ? this.lerp(pa.x, nb.x, k) : nb.x;
       const y = pa ? this.lerp(pa.y, nb.y, k) : nb.y;
       let bullet = this.netBullets.get(nb.id);
@@ -676,14 +586,14 @@ export class Game {
       }
       bullet.pos.x = x;
       bullet.pos.y = y;
-      seen.add(nb.id);
+      bullet.netStamp = stamp;
       bullets.push(bullet);
     }
-    for (const id of this.netBullets.keys()) if (!seen.has(id)) this.netBullets.delete(id);
+    this.netBullets.forEach(this.pruneStale);
     this.bullets = bullets;
 
-    const powerups: PowerUp[] = [];
-    const livePu = new Set<number>();
+    const powerups = this.scratchPowerups;
+    powerups.length = 0;
     for (const np of b.s.powerups) {
       let pu = this.netPowerups.get(np.id);
       if (!pu) {
@@ -692,14 +602,14 @@ export class Game {
       }
       pu.blinking = np.blink;
       pu.spawnTimer = np.tele ? Math.max(1, pu.spawnTimer || BALANCE.telegraphFrames) : 0; // counts down locally
-      livePu.add(np.id);
+      pu.netStamp = stamp;
       powerups.push(pu);
     }
-    for (const id of this.netPowerups.keys()) if (!livePu.has(id)) this.netPowerups.delete(id);
+    this.netPowerups.forEach(this.pruneStale);
     this.powerups = powerups;
 
-    const mines: Mine[] = [];
-    const liveMines = new Set<number>();
+    const mines = this.scratchMines;
+    mines.length = 0;
     for (const nm of b.s.mines) {
       let m = this.netMines.get(nm.id);
       if (!m) {
@@ -707,10 +617,10 @@ export class Game {
         this.netMines.set(nm.id, m);
       }
       m.armTimer = nm.armed ? 0 : 1;
-      liveMines.add(nm.id);
+      m.netStamp = stamp;
       mines.push(m);
     }
-    for (const id of this.netMines.keys()) if (!liveMines.has(id)) this.netMines.delete(id);
+    this.netMines.forEach(this.pruneStale);
     this.mines = mines;
   }
 
@@ -752,563 +662,6 @@ export class Game {
     }
   }
 
-  private applyServerState(state: GameStateSnapshot): void {
-    const now = Date.now();
-
-    // Track jitter for adaptive buffer
-    if (this.lastStateReceivedTime > 0) {
-      const timeSinceLastState = now - this.lastStateReceivedTime;
-      this.jitterSamples.push(timeSinceLastState);
-
-      // Keep only recent samples
-      if (this.jitterSamples.length > this.MAX_JITTER_SAMPLES) {
-        this.jitterSamples.shift();
-      }
-
-      // Update adaptive interpolation delay
-      this.updateInterpolationDelay();
-    }
-    this.lastStateReceivedTime = now;
-
-    // Buffer the server state for interpolation
-    this.serverStateBuffer.push({
-      state: state,
-      receivedTime: now,
-    });
-
-    // Keep buffer size manageable
-    if (this.serverStateBuffer.length > this.MAX_BUFFER_SIZE) {
-      this.serverStateBuffer.shift();
-    }
-
-    this.lastServerState = state;
-
-    // Apply non-player game state first (bullets, powerups, walls, etc.)
-    this.applyNonPlayerGameState(state);
-
-    // Reconcile local player prediction with server state
-    if (this.mode === 'online' && this.assignedTankId) {
-      this.reconcileWithServer(state);
-    }
-
-    // Update remote player with interpolation
-    this.updateRemotePlayerInterpolation(state);
-  }
-
-  private applyNonPlayerGameState(state: GameStateSnapshot): void {
-    // Merge delta state with last full state
-    const mergedState = this.mergeDeltaState(state, this.lastServerState);
-
-    // Apply bullet states - reuse existing instances to preserve trails
-    const existingBullets = new Map<string, Bullet>();
-    const predictedBullets: Bullet[] = [];
-
-    this.bullets.forEach(b => {
-      if (b.isPredicted) {
-        predictedBullets.push(b);
-      } else {
-        existingBullets.set(b.id, b);
-      }
-    });
-
-    this.bullets = mergedState.bullets.map((bulletData) => {
-      let bullet = existingBullets.get(bulletData.id);
-
-      if (bullet) {
-        // Update existing bullet
-        bullet.pos.x = bulletData.x;
-        bullet.pos.y = bulletData.y;
-        bullet.vel.x = bulletData.velX;
-        bullet.vel.y = bulletData.velY;
-        bullet.bounces = bulletData.bounces;
-        bullet.active = true; // Ensure active
-      } else {
-        // Try to match with predicted bullet (same owner, close position)
-        const matchedPredicted = predictedBullets.find(pb =>
-          pb.ownerId === bulletData.ownerId &&
-          Math.abs(pb.pos.x - bulletData.x) < 50 &&
-          Math.abs(pb.pos.y - bulletData.y) < 50
-        );
-
-        if (matchedPredicted) {
-          // Reuse predicted bullet, just update to server authority
-          bullet = matchedPredicted;
-          bullet.id = bulletData.id; // Use server ID
-          bullet.isPredicted = false; // No longer predicted
-          bullet.predictionId = undefined;
-          // Smooth blend to server position (90% server, 10% predicted)
-          bullet.pos.x = bulletData.x * 0.9 + bullet.pos.x * 0.1;
-          bullet.pos.y = bulletData.y * 0.9 + bullet.pos.y * 0.1;
-          bullet.vel.x = bulletData.velX;
-          bullet.vel.y = bulletData.velY;
-          bullet.bounces = bulletData.bounces;
-          // Remove from predicted list
-          const idx = predictedBullets.indexOf(matchedPredicted);
-          if (idx !== -1) predictedBullets.splice(idx, 1);
-        } else {
-          // Create new bullet
-          const angle = Math.atan2(bulletData.velY, bulletData.velX);
-          bullet = new Bullet(
-            bulletData.x,
-            bulletData.y,
-            angle,
-            bulletData.color,
-            bulletData.ownerId,
-            bulletData.type
-          );
-          // Important: Sync ID and Velocity exactly
-          bullet.id = bulletData.id;
-          bullet.vel.x = bulletData.velX;
-          bullet.vel.y = bulletData.velY;
-          bullet.bounces = bulletData.bounces;
-        }
-      }
-      return bullet;
-    });
-
-    // Remove any remaining predicted bullets that weren't matched
-    // (likely server rejected them or they already hit something)
-    // Keep them for a short while in case of packet loss
-    for (const pb of predictedBullets) {
-      const age = Date.now() - (parseInt(pb.predictionId?.split('-')[1] || '0'));
-      if (age < 500) { // Keep for 500ms
-        this.bullets.push(pb);
-      }
-    }
-
-    // Apply powerup states - reuse existing instances to prevent blinking
-    const existingPowerups = new Map<string, PowerUp>();
-    this.powerups.forEach(p => existingPowerups.set(p.id, p));
-
-    this.powerups = mergedState.powerups
-      .filter((p) => p.active)
-      .map((powerupData) => {
-        let powerup = existingPowerups.get(powerupData.id);
-
-        if (powerup) {
-          // Update existing powerup (position shouldn't change, but update type if needed)
-          powerup.type = powerupData.type;
-        } else {
-          // Create new powerup with server's ID
-          powerup = new PowerUp(powerupData.x, powerupData.y, powerupData.type, powerupData.id);
-        }
-        return powerup;
-      });
-
-    // Apply wall states (crates can be destroyed) - reuse existing instances to prevent blinking
-    const existingCrates = new Map<string, Wall>();
-    this.crates.forEach(c => existingCrates.set(c.id, c));
-
-    const updatedCrates: Wall[] = [];
-    for (const wallData of mergedState.walls) {
-      if (wallData.destructible && wallData.active) {
-        let crate = existingCrates.get(wallData.id);
-
-        if (crate) {
-          // Update existing crate health
-          if (wallData.health !== undefined) {
-            crate.health = wallData.health;
-          }
-        } else {
-          // Create new crate with server's ID
-          crate = new Wall(wallData.x, wallData.y, wallData.w, wallData.h, true, wallData.id);
-          if (wallData.health !== undefined) {
-            crate.health = wallData.health;
-          }
-        }
-        updatedCrates.push(crate);
-      }
-    }
-
-    this.crates = updatedCrates;
-
-    // Apply scores - create new object to ensure React detects change
-    if (mergedState.scores) {
-      // Force new object reference for React state comparison
-      this.scores = {
-        p1: mergedState.scores.p1,
-        p2: mergedState.scores.p2
-      };
-    }
-
-    // Apply sudden death state
-    this.suddenDeathActive = mergedState.suddenDeath;
-
-    // Update game start time to match server game time (server sends in seconds, convert to ms)
-    this.gameStartTime = Date.now() - (mergedState.gameTime * 1000);
-  }
-
-  private mergeDeltaState(
-    deltaState: GameStateSnapshot,
-    lastFullState: GameStateSnapshot | null
-  ): GameStateSnapshot {
-    // If not a delta or no previous state, return as-is
-    if (!deltaState.isDelta || !lastFullState) {
-      return deltaState;
-    }
-
-    // Merge delta with last full state
-    const merged: GameStateSnapshot = {
-      ...deltaState,
-      tanks: [...lastFullState.tanks],
-      bullets: [...lastFullState.bullets],
-      powerups: [...lastFullState.powerups],
-      walls: [...lastFullState.walls],
-      hazards: [...lastFullState.hazards],
-    };
-
-    // Update tanks with delta changes
-    for (const deltaTank of deltaState.tanks) {
-      const index = merged.tanks.findIndex((t) => t.id === deltaTank.id);
-      if (index >= 0) {
-        merged.tanks[index] = deltaTank;
-      } else {
-        merged.tanks.push(deltaTank);
-      }
-    }
-
-    // Update bullets with delta changes
-    // First, remove bullets marked as removed
-    if (deltaState.removedBullets && deltaState.removedBullets.length > 0) {
-      const removedSet = new Set(deltaState.removedBullets);
-      merged.bullets = merged.bullets.filter((b) => !removedSet.has(b.id));
-    }
-
-    // Then, add/update bullets from delta
-    for (const deltaBullet of deltaState.bullets) {
-      const index = merged.bullets.findIndex((b) => b.id === deltaBullet.id);
-      if (index >= 0) {
-        merged.bullets[index] = deltaBullet;
-      } else {
-        merged.bullets.push(deltaBullet);
-      }
-    }
-
-    // Update powerups with delta changes
-    for (const deltaPowerup of deltaState.powerups) {
-      const index = merged.powerups.findIndex((p) => p.id === deltaPowerup.id);
-      if (index >= 0) {
-        merged.powerups[index] = deltaPowerup;
-      } else {
-        merged.powerups.push(deltaPowerup);
-      }
-    }
-
-    // Update walls with delta changes
-    for (const deltaWall of deltaState.walls) {
-      const index = merged.walls.findIndex((w) => w.id === deltaWall.id);
-      if (index >= 0) {
-        merged.walls[index] = deltaWall;
-      } else {
-        merged.walls.push(deltaWall);
-      }
-    }
-
-    return merged;
-  }
-
-  private reconcileWithServer(serverState: GameStateSnapshot): void {
-    if (!this.assignedTankId || !this.networkManager) return;
-
-    const localTank = this.assignedTankId === 1 ? this.p1 : this.p2;
-    const serverTank = serverState.tanks.find((t) => t.id === this.assignedTankId);
-
-    if (!serverTank) return;
-
-    // Get the last processed input sequence from server
-    const playerId = this.networkManager.getPlayerId();
-    const lastProcessedSeq = serverState.lastProcessedInput[playerId] || 0;
-
-    // Remove processed predictions from history
-    this.predictionHistory = this.predictionHistory.filter(
-      (p) => p.sequenceNumber > lastProcessedSeq
-    );
-
-    // Check for prediction error (mismatch between client and server)
-    const positionError = Math.sqrt(
-      Math.pow(localTank.pos.x - serverTank.x, 2) + Math.pow(localTank.pos.y - serverTank.y, 2)
-    );
-
-    // Hybrid reconciliation based on error magnitude
-    if (positionError > this.RECONCILIATION_THRESHOLD_SNAP) {
-      // Large error - instant snap + replay to prevent major desync
-      Logger.debug(`[Reconciliation] SNAP: error=${positionError.toFixed(2)}px`);
-
-      // Reset to server state
-      localTank.pos.x = serverTank.x;
-      localTank.pos.y = serverTank.y;
-      localTank.angle = serverTank.angle;
-      localTank.health = serverTank.health;
-      localTank.ammo = serverTank.ammo;
-      localTank.chargeLevel = serverTank.chargeLevel;
-      localTank.isCharging = serverTank.isCharging;
-      localTank.currentWeapon = serverTank.currentWeapon;
-      localTank.speedTimer = serverTank.speedTimer;
-      localTank.shieldTimer = serverTank.shieldTimer;
-      localTank.weaponTimer = serverTank.weaponTimer;
-      localTank.isReloading = serverTank.isReloading;
-      if (serverTank.isReloading && serverTank.reloadProgress !== undefined) {
-        localTank.reloadTimer = localTank.reloadDuration * (1 - serverTank.reloadProgress);
-      }
-      localTank.dead = serverTank.dead;
-
-      // Replay unprocessed inputs on top of server state
-      this.replayPredictions();
-    } else if (positionError > this.RECONCILIATION_THRESHOLD_SMOOTH) {
-      // Small error - smooth correction without replay
-      Logger.debug(`[Reconciliation] SMOOTH: error=${positionError.toFixed(2)}px`);
-
-      const alpha = 0.15; // 15% correction per frame - smooth over ~7 frames (100ms at 60fps) to eliminate rubber-banding
-      localTank.pos.x += (serverTank.x - localTank.pos.x) * alpha;
-      localTank.pos.y += (serverTank.y - localTank.pos.y) * alpha;
-
-      // Smooth angle correction
-      const angleDiff = serverTank.angle - localTank.angle;
-      const normalizedDiff = Math.atan2(Math.sin(angleDiff), Math.cos(angleDiff));
-      localTank.angle += normalizedDiff * alpha;
-
-      // Update non-predicted properties
-      localTank.health = serverTank.health;
-      localTank.ammo = serverTank.ammo;
-      localTank.currentWeapon = serverTank.currentWeapon;
-      localTank.speedTimer = serverTank.speedTimer;
-      localTank.shieldTimer = serverTank.shieldTimer;
-      localTank.weaponTimer = serverTank.weaponTimer;
-      localTank.isReloading = serverTank.isReloading;
-      if (serverTank.isReloading && serverTank.reloadProgress !== undefined) {
-        localTank.reloadTimer = localTank.reloadDuration * (1 - serverTank.reloadProgress);
-      }
-      localTank.dead = serverTank.dead;
-
-      // Don't replay predictions for small corrections
-    } else {
-      // Error < 10px - no position correction needed
-      // Just update non-predicted properties
-      localTank.health = serverTank.health;
-      localTank.ammo = serverTank.ammo;
-      localTank.currentWeapon = serverTank.currentWeapon;
-      localTank.speedTimer = serverTank.speedTimer;
-      localTank.shieldTimer = serverTank.shieldTimer;
-      localTank.weaponTimer = serverTank.weaponTimer;
-      localTank.isReloading = serverTank.isReloading;
-      if (serverTank.isReloading && serverTank.reloadProgress !== undefined) {
-        localTank.reloadTimer = localTank.reloadDuration * (1 - serverTank.reloadProgress);
-      }
-      localTank.dead = serverTank.dead;
-    }
-  }
-
-  private replayPredictions(): void {
-    if (!this.assignedTankId || !this.networkManager) return;
-
-    const localTank = this.assignedTankId === 1 ? this.p1 : this.p2;
-    const remoteTank = this.assignedTankId === 1 ? this.p2 : this.p1;
-    const pendingInputs = this.networkManager.getPendingInputs();
-
-    // Replay each pending input to bring local state up to date
-    for (const input of pendingInputs) {
-      const keys = this.convertInputToKeys(input);
-
-      // Simulate one update step with this input
-      localTank.update(
-        keys,
-        this.walls,
-        this.crates,
-        this.hazards,
-        remoteTank,
-        this.suddenDeathActive ? this.ringRadius : null,
-        this.settings
-      );
-    }
-  }
-
-  private convertInputToKeys(input: any): Record<string, boolean> {
-    if (!this.assignedTankId) return {};
-
-    const localTank = this.assignedTankId === 1 ? this.p1 : this.p2;
-    const keys: Record<string, boolean> = {};
-
-    // Convert movement vector to key presses
-    if (input.movement.y < 0) keys[localTank.controls.up] = true;
-    if (input.movement.y > 0) keys[localTank.controls.down] = true;
-    if (input.movement.x < 0) keys[localTank.controls.left] = true;
-    if (input.movement.x > 0) keys[localTank.controls.right] = true;
-    if (input.shoot) keys[localTank.controls.shoot] = true;
-
-    return keys;
-  }
-
-  private savePredictedState(sequenceNumber: number): void {
-    if (!this.assignedTankId) return;
-
-    const localTank = this.assignedTankId === 1 ? this.p1 : this.p2;
-
-    const state: PredictedState = {
-      timestamp: Date.now(),
-      sequenceNumber,
-      position: { x: localTank.pos.x, y: localTank.pos.y },
-      angle: localTank.angle,
-      velocity: { x: 0, y: 0 },
-      health: localTank.health,
-      ammo: localTank.ammo,
-      chargeLevel: localTank.chargeLevel,
-    };
-
-    this.predictionHistory.push(state);
-
-    // Limit history size
-    if (this.predictionHistory.length > this.MAX_PREDICTION_HISTORY) {
-      this.predictionHistory.shift();
-    }
-  }
-
-  private updateInterpolationDelay(): void {
-    if (this.jitterSamples.length < 10) return; // Need enough samples
-
-    // Calculate average jitter (time between state updates)
-    const avgJitter = this.jitterSamples.reduce((a, b) => a + b, 0) / this.jitterSamples.length;
-
-    // Get server tick rate from last state (default 60Hz if not available)
-    const serverTickRate = this.lastServerState?.tickRate || 60;
-    const tickPeriod = 1000 / serverTickRate; // Time per tick in ms
-
-    // ADAPTIVE INTERPOLATION STRATEGY (Valorant-inspired):
-    // Good network (low jitter < 5ms): ZERO interpolation - instant state application
-    // Decent network (5-15ms jitter): Minimal interpolation - half a tick
-    // Bad network (>15ms jitter): Full interpolation + extrapolation
-
-    if (avgJitter < 5) {
-      // Perfect network - instant apply like Valorant
-      this.interpolationDelay = 0;
-    } else if (avgJitter < 15) {
-      // Slight jitter - minimal buffer (half a tick for safety)
-      this.interpolationDelay = tickPeriod * 0.5;
-    } else {
-      // High jitter - use adaptive buffer
-      const targetDelay = Math.min(
-        this.MAX_INTERPOLATION_DELAY,
-        Math.max(this.MIN_INTERPOLATION_DELAY, tickPeriod * 1.5 + avgJitter)
-      );
-      // Smooth transition
-      const alpha = 0.1;
-      this.interpolationDelay = this.interpolationDelay * (1 - alpha) + targetDelay * alpha;
-    }
-  }
-
-  private updateRemotePlayerInterpolation(serverState: GameStateSnapshot): void {
-    if (!this.assignedTankId) return;
-
-    const remoteTankId = this.assignedTankId === 1 ? 2 : 1;
-    const serverRemoteTank = serverState.tanks.find((t) => t.id === remoteTankId);
-
-    if (!serverRemoteTank) return;
-
-    // Use adaptive interpolation buffer to smooth out remote player movement
-    const renderTime = Date.now() - this.interpolationDelay;
-
-    // Find two states to interpolate between
-    let fromState: BufferedServerState | null = null;
-    let toState: BufferedServerState | null = null;
-
-    for (let i = 0; i < this.serverStateBuffer.length - 1; i++) {
-      const current = this.serverStateBuffer[i];
-      const next = this.serverStateBuffer[i + 1];
-
-      if (current.receivedTime <= renderTime && next.receivedTime >= renderTime) {
-        fromState = current;
-        toState = next;
-        break;
-      }
-    }
-
-    // If we have states to interpolate between, use them
-    if (fromState && toState) {
-      const fromTank = fromState.state.tanks.find((t) => t.id === remoteTankId);
-      const toTank = toState.state.tanks.find((t) => t.id === remoteTankId);
-
-      if (fromTank && toTank) {
-        const totalDuration = toState.receivedTime - fromState.receivedTime;
-        const elapsed = renderTime - fromState.receivedTime;
-        const t = Math.min(1, Math.max(0, elapsed / totalDuration));
-
-        // Interpolate position and angle
-        const remoteTank = remoteTankId === 1 ? this.p1 : this.p2;
-        remoteTank.pos.x = this.lerp(fromTank.x, toTank.x, t);
-        remoteTank.pos.y = this.lerp(fromTank.y, toTank.y, t);
-        // Don't interpolate angle - snap it to prevent visual desync with bullets
-        remoteTank.angle = toTank.angle;
-        remoteTank.health = toTank.health;
-        remoteTank.ammo = toTank.ammo;
-        remoteTank.chargeLevel = toTank.chargeLevel;
-        remoteTank.isCharging = toTank.isCharging;
-        remoteTank.currentWeapon = toTank.currentWeapon;
-        remoteTank.speedTimer = toTank.speedTimer;
-        remoteTank.shieldTimer = toTank.shieldTimer;
-        remoteTank.weaponTimer = toTank.weaponTimer;
-        remoteTank.isReloading = toTank.isReloading;
-        if (toTank.isReloading && toTank.reloadProgress !== undefined) {
-          remoteTank.reloadTimer = remoteTank.reloadDuration * (1 - toTank.reloadProgress);
-        }
-        remoteTank.dead = toTank.dead;
-
-        // Update velocity for dead reckoning
-        const deltaTime = toState.receivedTime - fromState.receivedTime;
-        if (deltaTime > 0) {
-          this.remotePlayerVelocity.x = (toTank.x - fromTank.x) / deltaTime * 1000; // pixels/sec
-          this.remotePlayerVelocity.y = (toTank.y - fromTank.y) / deltaTime * 1000;
-        }
-
-        return;
-      }
-    }
-
-    // Fallback: No interpolation buffer available
-    // Use dead reckoning if packet loss detected
-    const remoteTank = remoteTankId === 1 ? this.p1 : this.p2;
-    const timeSinceLastUpdate = Date.now() - this.lastStateReceivedTime;
-
-    if (timeSinceLastUpdate < this.MAX_EXTRAPOLATION_TIME && this.lastServerState) {
-      // Extrapolate position using last known velocity
-      const lastRemoteTank = this.lastServerState.tanks.find((t) => t.id === remoteTankId);
-      if (lastRemoteTank) {
-        const dt = timeSinceLastUpdate / 1000; // Convert to seconds
-        let extrapolatedX = lastRemoteTank.x + this.remotePlayerVelocity.x * dt;
-        let extrapolatedY = lastRemoteTank.y + this.remotePlayerVelocity.y * dt;
-
-        // Clamp to map bounds
-        extrapolatedX = Math.max(20, Math.min(Constants.GAME_WIDTH - 20, extrapolatedX));
-        extrapolatedY = Math.max(20, Math.min(Constants.GAME_HEIGHT - 20, extrapolatedY));
-
-        remoteTank.pos.x = extrapolatedX;
-        remoteTank.pos.y = extrapolatedY;
-        // Keep other properties from last known state
-        return;
-      }
-    }
-
-    // Final fallback: use latest server state directly
-    remoteTank.pos.x = serverRemoteTank.x;
-    remoteTank.pos.y = serverRemoteTank.y;
-    remoteTank.angle = serverRemoteTank.angle;
-    remoteTank.health = serverRemoteTank.health;
-    remoteTank.ammo = serverRemoteTank.ammo;
-    remoteTank.chargeLevel = serverRemoteTank.chargeLevel;
-    remoteTank.isCharging = serverRemoteTank.isCharging;
-    remoteTank.currentWeapon = serverRemoteTank.currentWeapon;
-    remoteTank.speedTimer = serverRemoteTank.speedTimer;
-    remoteTank.shieldTimer = serverRemoteTank.shieldTimer;
-    remoteTank.weaponTimer = serverRemoteTank.weaponTimer;
-    remoteTank.isReloading = serverRemoteTank.isReloading;
-    if (serverRemoteTank.isReloading && serverRemoteTank.reloadProgress !== undefined) {
-      remoteTank.reloadTimer = remoteTank.reloadDuration * (1 - serverRemoteTank.reloadProgress);
-    }
-    remoteTank.dead = serverRemoteTank.dead;
-
-    // Reset velocity if directly snapping to server state
-    this.remotePlayerVelocity.x = 0;
-    this.remotePlayerVelocity.y = 0;
-  }
-
   // Linear interpolation helper
   private lerp(a: number, b: number, t: number): number {
     return a + (b - a) * t;
@@ -1333,70 +686,6 @@ export class Game {
     this.p1.fireLocked = this.p2.fireLocked = locked;
     const keys = this.inputManager.getKeyboardState();
 
-    // Handle online mode with client-side prediction
-    if (this.mode === 'online' && this.networkManager && this.assignedTankId) {
-      // Calculate movement vector from keyboard state
-      const localTank = this.assignedTankId === 1 ? this.p1 : this.p2;
-      const remoteTank = this.assignedTankId === 1 ? this.p2 : this.p1;
-      const controls = localTank.controls;
-
-      const movement = {
-        x: (keys[controls.right] ? 1 : 0) - (keys[controls.left] ? 1 : 0),
-        y: (keys[controls.down] ? 1 : 0) - (keys[controls.up] ? 1 : 0),
-      };
-
-      const shoot = keys[controls.shoot] || false;
-      const chargeLevel = localTank.chargeLevel || 0;
-
-      // Send input to server
-      this.networkManager.sendInput(movement, shoot, chargeLevel);
-
-      // CLIENT-SIDE PREDICTION: Apply local input immediately for instant feedback
-      const localKeys: Record<string, boolean> = {};
-      if (movement.y < 0) localKeys[controls.up] = true;
-      if (movement.y > 0) localKeys[controls.down] = true;
-      if (movement.x < 0) localKeys[controls.left] = true;
-      if (movement.x > 0) localKeys[controls.right] = true;
-      if (shoot) localKeys[controls.shoot] = true;
-
-      // Update local player immediately (prediction)
-      const newBullets = localTank.update(
-        localKeys,
-        this.walls,
-        this.crates,
-        this.hazards,
-        remoteTank,
-        this.suddenDeathActive ? this.ringRadius : null,
-        this.settings
-      );
-
-      // Mark new bullets as predicted for reconciliation
-      for (const bullet of newBullets) {
-        bullet.isPredicted = true;
-        bullet.predictionId = `pred-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-      }
-
-      this.bullets.push(...newBullets);
-
-      // Save predicted state for later reconciliation
-      const pendingInputs = this.networkManager.getPendingInputs();
-      if (pendingInputs.length > 0) {
-        const lastInput = pendingInputs[pendingInputs.length - 1];
-        this.savePredictedState(lastInput.sequenceNumber);
-      }
-
-      // Update particles and bullets locally for smooth visuals
-      for (let i = this.bullets.length - 1; i >= 0; i--) {
-        const b = this.bullets[i];
-        b.update(this.walls, this.crates);
-
-        if (!b.active) this.bullets.splice(i, 1);
-      }
-
-      // Server will update remote player and game state via callbacks
-      return;
-    }
-
     // P2P guest: predict own tank, render the host's world; the host runs the real sim
     if (this.mode === 'lan' && this.lanNetworkManager && !this.lanNetworkManager.isHost()) {
       this.updateGuest(keys);
@@ -1406,19 +695,6 @@ export class Game {
     // Local/AI mode - process locally
     let p1Keys = keys;
     let p2Keys = keys;
-
-    if (this.mode === 'online' && this.settings.localPlayerControls) {
-      // Filter controls - only allow the chosen control scheme
-      const emptyKeys: Record<string, boolean> = {};
-
-      if (this.settings.localPlayerControls === 'wasd') {
-        // Local player uses WASD (P1 controls), disable P2 arrow controls
-        p2Keys = emptyKeys;
-      } else {
-        // Local player uses Arrows (P2 controls), disable P1 WASD controls
-        p1Keys = emptyKeys;
-      }
-    }
 
     // Update tanks (the 2 s power-up telegraph, ring and map gadgets are part of the same fixed step)
     this.syncRing();
@@ -1516,14 +792,12 @@ export class Game {
     if (this.resolveDeaths()) return;
 
     // Time limit (local/AI/host): higher health wins, a dead level race goes to overtime
-    if (this.mode !== 'online') {
-      const result = this.gameRulesSystem.checkTimeLimit(this.settings, this.scores, this.p1.health, this.p2.health);
-      if (result === 'OT') {
-        this.p1.health = this.p2.health = 1; // overtime: the next hit wins
-      } else if (result !== null) {
-        this.endGame(result);
-        return;
-      }
+    const result = this.gameRulesSystem.checkTimeLimit(this.settings, this.scores, this.p1.health, this.p2.health);
+    if (result === 'OT') {
+      this.p1.health = this.p2.health = 1; // overtime: the next hit wins
+    } else if (result !== null) {
+      this.endGame(result);
+      return;
     }
 
     // PowerUp Spawner - use settings.powerupSpawnRate (in seconds)
@@ -1688,6 +962,7 @@ export class Game {
     this.ctx.scale(z, z);
     this.ctx.translate(-Constants.GAME_WIDTH / 2, -Constants.GAME_HEIGHT / 2);
 
+    this.renderSystem.scale = scale;
     try {
       // Delegate to RenderSystem
       this.renderSystem.render(
@@ -2026,11 +1301,6 @@ export class Game {
 
   public getAIDifficulty(): AIDifficulty {
     return this.settings.aiDifficulty;
-  }
-
-  // Network manager access for online mode
-  public getNetworkManager(): NetworkManager | null {
-    return this.networkManager;
   }
 
   public getAssignedTankId(): number | null {

@@ -1,12 +1,13 @@
 // Bullet class (extracted from HTML lines 546-652)
 import { Vector } from '../utils/Vector';
-import { Wall } from './Wall';
+import { Wall, coverAt } from './Wall';
 import { Constants, MAX_BOUNCES } from '../utils/Constants';
 import { BALANCE } from '../utils/Balance';
 
 export type BulletType = 'NORMAL' | 'CHARGE' | 'SHOTGUN' | 'LASER';
 
 export class Bullet {
+  public netStamp = 0; // guest: last interpolation frame that saw this entity
   public pos: Vector;
   public vel: Vector;
   public radius: number;
@@ -93,8 +94,8 @@ export class Bullet {
     }
 
     // Wall/Crate Collisions
-    const allWalls = [...walls, ...crates];
-    for (const w of allWalls) {
+    for (let i = 0, n = walls.length + crates.length; i < n; i++) {
+      const w = coverAt(walls, crates, i);
       if (!w.active) continue;
 
       if (

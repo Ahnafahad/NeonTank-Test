@@ -3,6 +3,7 @@ import { Constants } from '../utils/Constants';
 import { BALANCE } from '../utils/Balance';
 
 export class Mine {
+  public netStamp = 0; // guest: last interpolation frame that saw this entity
   public armTimer: number = BALANCE.mine.arm;
   public active = true;
   public netId = 0;

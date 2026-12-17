@@ -1,6 +1,6 @@
 // Tank class (extracted from HTML lines 654-1062)
 import { Vector } from '../utils/Vector';
-import { Wall } from './Wall';
+import { Wall, coverAt } from './Wall';
 import { PowerUp, PowerUpType } from './PowerUp';
 import { Bullet, BulletType } from './Bullet';
 import { Hazard } from './Hazard';
@@ -253,9 +253,9 @@ export class Tank {
     )
       collided = true;
 
-    const allWalls = [...walls, ...crates];
     if (!collided) {
-      for (const w of allWalls) {
+      for (let i = 0, n = walls.length + crates.length; i < n; i++) {
+        const w = coverAt(walls, crates, i);
         if (!w.active) continue;
         if (
           nextPos.x + 10 > w.x &&
@@ -287,7 +287,11 @@ export class Tank {
       const nx = pad.tx + d.x * BALANCE.pad.exitOffset;
       const ny = pad.ty + d.y * BALANCE.pad.exitOffset;
       const inside = nx > 15 && nx < Constants.GAME_WIDTH - 15 && ny > 15 && ny < Constants.GAME_HEIGHT - 15;
-      const blocked = [...walls, ...crates].some((w) => w.active && nx + 10 > w.x && nx - 10 < w.x + w.w && ny + 10 > w.y && ny - 10 < w.y + w.h);
+      let blocked = false;
+      for (let i = 0, n = walls.length + crates.length; i < n && !blocked; i++) {
+        const w = coverAt(walls, crates, i);
+        blocked = w.active && nx + 10 > w.x && nx - 10 < w.x + w.w && ny + 10 > w.y && ny - 10 < w.y + w.h;
+      }
       if (inside && !blocked) this.pos = new Vector(nx, ny);
       return;
     }
@@ -377,9 +381,9 @@ export class Tank {
       )
         collided = true;
 
-      const allWalls = [...walls, ...crates];
       if (!collided) {
-        for (const w of allWalls) {
+        for (let i = 0, n = walls.length + crates.length; i < n; i++) {
+          const w = coverAt(walls, crates, i);
           if (!w.active) continue;
           if (
             nextPos.x + 10 > w.x &&

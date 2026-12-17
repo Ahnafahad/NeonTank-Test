@@ -1,4 +1,5 @@
 import { sanitizeNick } from '@/lib/identity';
+import { MAP_VARIANTS } from '../map/MapPresets';
 
 // Settings that change the simulation. The host's values are sent to the guest in the
 // ctrl 'start' message so both sides play the same rules. Visual/audio settings stay local.
@@ -10,7 +11,7 @@ const RULES: Record<string, Rule> = {
   unlimitedAmmo: 'bool', lowGravity: 'bool', timeLimitEnabled: 'bool', scoreLimitEnabled: 'bool',
   gameSpeed: [0.5, 2], maxBounces: [0, 5], startingHealth: [50, 200], powerupSpawnRate: [1, 20],
   timeLimitSeconds: [30, 300], scoreLimitValue: [1, 10], bestOf: [1, 5],
-  mapVariant: ['classic', 'maze', 'open', 'fortress', 'random'],
+  mapVariant: MAP_VARIANTS,
 };
 
 /** Keep only known keys with valid types, clamped to range. Unknown/invalid keys are dropped. */

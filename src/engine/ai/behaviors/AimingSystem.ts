@@ -1,7 +1,7 @@
 // Aiming System - Predictive targeting for AI
 import { Vector } from '../../utils/Vector';
 import { Tank } from '../../entities/Tank';
-import { Wall } from '../../entities/Wall';
+import { Wall, coverAt } from '../../entities/Wall';
 import { Constants } from '../../utils/Constants';
 import { BALANCE } from '../../utils/Balance';
 
@@ -104,15 +104,16 @@ export class AimingSystem {
   }
 
   private hasLineOfSight(from: Vector, to: Vector, walls: Wall[], crates: Wall[]): boolean {
-    const allObstacles = [...walls, ...crates.filter(c => c.active)];
     const direction = to.sub(from).normalize();
     const distance = from.distanceTo(to);
     const steps = Math.ceil(distance / 10);
 
     for (let i = 1; i < steps; i++) {
       const checkPos = from.add(direction.mult(i * 10));
-      for (const obstacle of allObstacles) {
+      for (let j = 0, n = walls.length + crates.length; j < n; j++) {
+        const obstacle = coverAt(walls, crates, j);
         if (
+          obstacle.active &&
           checkPos.x > obstacle.x - 5 &&
           checkPos.x < obstacle.x + obstacle.w + 5 &&
           checkPos.y > obstacle.y - 5 &&

@@ -4,7 +4,8 @@
 export type WeatherType = 'none' | 'rain' | 'snow' | 'fog';
 
 // === Map Variant Types ===
-export type MapVariant = 'classic' | 'maze' | 'open' | 'fortress' | 'random';
+export type { MapVariant } from '@/engine/map/MapPresets';
+import type { MapVariant } from '@/engine/map/MapPresets';
 
 // === Colorblind Mode Types ===
 export type ColorblindMode = 'none' | 'deuteranopia' | 'protanopia' | 'tritanopia';
@@ -211,5 +212,4 @@ export const SETTING_CONSTRAINTS = {
 
 // === Option Arrays for Select Inputs ===
 export const WEATHER_OPTIONS: readonly WeatherType[] = ['none', 'rain', 'snow', 'fog'] as const;
-export const MAP_VARIANT_OPTIONS: readonly MapVariant[] = ['classic', 'maze', 'open', 'fortress', 'random'] as const;
 export const COLORBLIND_MODE_OPTIONS: readonly ColorblindMode[] = ['none', 'deuteranopia', 'protanopia', 'tritanopia'] as const;

@@ -1,7 +1,19 @@
 // Map preset configurations for different map variants
 import { Vector } from '../utils/Vector';
 
-export type MapVariant = 'classic' | 'maze' | 'open' | 'fortress' | 'random';
+export const ARENAS = ['crossfire', 'pinwheel', 'bunker', 'towers', 'gauntlet'] as const;
+export type ArenaId = (typeof ARENAS)[number];
+export const MAP_VARIANTS = ['classic', 'maze', 'open', 'fortress', ...ARENAS, 'random', 'rotate'] as const;
+export type MapVariant = (typeof MAP_VARIANTS)[number];
+export const MAP_NAMES: Record<MapVariant, string> = {
+  classic: 'Classic', maze: 'Maze', open: 'Open Arena', fortress: 'Fortress', random: 'Random',
+  crossfire: 'Crossfire', pinwheel: 'Pinwheel', bunker: 'Bunker Run', towers: 'Twin Towers', gauntlet: 'Gauntlet',
+  rotate: 'Random rotation',
+};
+export const isMapVariant = (v: unknown): v is MapVariant => (MAP_VARIANTS as readonly unknown[]).includes(v);
+/** 'rotate' picks one of the hand-made arenas from the match seed (host and guest agree); other variants pass through. */
+export const resolveVariant = (v: MapVariant, seed: number): Exclude<MapVariant, 'rotate'> =>
+  v === 'rotate' ? ARENAS[seed % ARENAS.length] : v;
 
 export interface WallConfig {
   x: number;
@@ -185,12 +197,69 @@ const FORTRESS_PRESET: MapPresetConfig = {
   lasers: [{ axis: 'v', min: 320, max: 680 }],
 };
 
+
+// ---- Hand-made arenas (73). Everything is point-symmetric about the world centre (500,350): list a rect
+// once in `a` and its 180-degree twin is added; `c` holds rects that are their own twin. Neither spawn side is favoured.
+const rot = <T extends { x: number; y: number; w: number; h: number }>(r: T): T => ({ ...r, x: 1000 - r.x - r.w, y: 700 - r.y - r.h });
+const sym = <T extends { x: number; y: number; w: number; h: number }>(a: T[], c: T[] = []): T[] => [...a, ...a.map(rot), ...c];
+const W = (x: number, y: number, w: number, h: number): WallConfig => ({ x, y, w, h });
+const C = (x: number, y: number, w = 40, h = 40): WallConfig => ({ x, y, w, h, destructible: true });
+const H = (x: number, y: number, w: number, h: number): HazardConfig => ({ x, y, w, h, type: 'RADIATION' });
+const SPAWN = { p1: { x: 100, y: 350 }, p2: { x: 900, y: 350 } };
+// two beams half a period apart are exact mirror images of each other at every instant
+const beams = (axis: 'h' | 'v', min: number, max: number): LaserConfig[] => [{ axis, min, max }, { axis, min, max, phase: 0.5 }];
+
+const CROSSFIRE: MapPresetConfig = {
+  walls: sym([W(240, 140, 40, 40), W(240, 520, 40, 40), W(380, 60, 20, 110)], [W(470, 320, 60, 60)]),
+  crates: sym([C(330, 310), C(330, 350)]),
+  hazards: [],
+  spawnPoints: SPAWN,
+  pads: [[250, 350, 750, 350]],
+};
+
+const PINWHEEL: MapPresetConfig = {
+  walls: sym([W(430, 140, 20, 160), W(250, 300, 160, 20)]),
+  crates: [C(460, 310), C(500, 310), C(460, 350), C(500, 350), ...sym([C(200, 520)])],
+  hazards: sym([H(150, 60, 100, 60)]),
+  spawnPoints: SPAWN,
+  lasers: beams('h', 90, 610),
+};
+
+const BUNKER: MapPresetConfig = {
+  walls: sym([W(220, 200, 20, 120), W(220, 380, 20, 120), W(400, 230, 200, 20)]),
+  crates: sym([C(300, 330, 30, 40), C(380, 100)]),
+  hazards: [H(440, 320, 120, 60)],
+  spawnPoints: SPAWN,
+  pads: [[120, 90, 880, 610], [120, 610, 880, 90]],
+};
+
+const TOWERS: MapPresetConfig = {
+  walls: sym([W(330, 170, 80, 80), W(330, 450, 80, 80), W(60, 90, 120, 20)]),
+  crates: [C(480, 260), C(480, 400), ...sym([C(250, 340, 40, 20)])],
+  hazards: sym([H(440, 40, 120, 50)]),
+  spawnPoints: SPAWN,
+  pads: [[200, 120, 800, 580]],
+};
+
+const GAUNTLET: MapPresetConfig = {
+  walls: sym([W(160, 100, 60, 20), W(160, 580, 60, 20)], [W(300, 250, 400, 20), W(300, 430, 400, 20)]),
+  crates: [C(480, 330), ...sym([C(380, 320)])],
+  hazards: [],
+  spawnPoints: SPAWN,
+  lasers: beams('v', 160, 840),
+};
+
 // Map presets object for easy access
-export const MapPresets: Record<Exclude<MapVariant, 'random'>, MapPresetConfig> = {
+export const MapPresets: Record<Exclude<MapVariant, 'random' | 'rotate'>, MapPresetConfig> = {
   classic: CLASSIC_PRESET,
   maze: MAZE_PRESET,
   open: OPEN_PRESET,
   fortress: FORTRESS_PRESET,
+  crossfire: CROSSFIRE,
+  pinwheel: PINWHEEL,
+  bunker: BUNKER,
+  towers: TOWERS,
+  gauntlet: GAUNTLET,
 };
 
 // Random map generation parameters

@@ -67,7 +67,7 @@ export class MapGenerator {
   /**
    * Generate map data for a given variant
    */
-  public generateMap(variant: MapVariant): MapData {
+  public generateMap(variant: Exclude<MapVariant, 'rotate'>): MapData {
     if (variant === 'random') {
       return this.generateRandomMap();
     }

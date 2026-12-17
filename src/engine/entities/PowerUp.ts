@@ -11,6 +11,7 @@ export const POWERUP_LIFE = 720; // ticks (12 s) a collectable power-up stays be
 const BLINK_AT = POWERUP_LIFE - 120; // blink for the last 2 s
 
 export class PowerUp {
+  public netStamp = 0; // guest: last interpolation frame that saw this entity
   public pos: Vector;
   public type: PowerUpType;
   public radius: number;

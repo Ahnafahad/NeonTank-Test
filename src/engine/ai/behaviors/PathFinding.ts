@@ -1,188 +1,154 @@
-// A* Pathfinding for tank navigation
+// A* pathfinding for tank navigation: Uint8Array grid, numeric node keys, binary min-heap.
+// The grid is rebuilt only when the map changes (new map arrays, a crate breaks, hazards change), not every frame.
 import { Vector } from '../../utils/Vector';
 import { Constants } from '../../utils/Constants';
 import { Wall } from '../../entities/Wall';
 
-interface PathNode {
-  x: number;
-  y: number;
-  g: number;
-  h: number;
-  f: number;
-  parent: PathNode | null;
-}
+const DIRS: readonly (readonly [number, number])[] = [
+  [0, -1], [0, 1], [-1, 0], [1, 0], [-1, -1], [1, -1], [-1, 1], [1, 1],
+];
 
 export class PathFinding {
   private gridSize: number;
   private gridWidth: number;
   private gridHeight: number;
-  private grid: boolean[][];
+  private grid: Uint8Array; // 1 = walkable
+  private sigWalls: Wall[] | null = null;
+  private sigActive = -1;
+  private sigHazards: unknown = null;
+  private sigHazardCount = -1;
+
+  // A* scratch, reused every call (index = y * gridWidth + x)
+  private g: Float32Array;
+  private f: Float32Array;
+  private parent: Int32Array;
+  private state: Uint8Array; // 0 unseen, 1 open, 2 closed
+  private heap: Int32Array;
+  private heapSize = 0;
 
   constructor(gridSize: number = 50) {
     this.gridSize = gridSize;
     this.gridWidth = Math.ceil(Constants.GAME_WIDTH / gridSize);
     this.gridHeight = Math.ceil(Constants.GAME_HEIGHT / gridSize);
-    this.grid = [];
-    this.initGrid();
+    const n = this.gridWidth * this.gridHeight;
+    this.grid = new Uint8Array(n);
+    this.g = new Float32Array(n);
+    this.f = new Float32Array(n);
+    this.parent = new Int32Array(n);
+    this.state = new Uint8Array(n);
+    this.heap = new Int32Array(n * 8); // lazy-deletion heap: duplicates allowed
   }
 
-  private initGrid(): void {
-    this.grid = [];
-    for (let y = 0; y < this.gridHeight; y++) {
-      this.grid[y] = [];
-      for (let x = 0; x < this.gridWidth; x++) {
-        this.grid[y][x] = true;
+  private mark(x: number, y: number, w: number, h: number): void {
+    const gs = this.gridSize;
+    const endX = Math.ceil((x + w) / gs);
+    const endY = Math.ceil((y + h) / gs);
+    for (let gy = Math.max(0, Math.floor(y / gs)); gy < endY && gy < this.gridHeight; gy++) {
+      for (let gx = Math.max(0, Math.floor(x / gs)); gx < endX && gx < this.gridWidth; gx++) {
+        this.grid[gy * this.gridWidth + gx] = 0;
       }
     }
   }
 
-  updateGrid(walls: Wall[], crates: Wall[]): void {
-    this.initGrid();
-    const allObstacles = [...walls, ...crates.filter(c => c.active)];
+  updateGridWithHazards(walls: Wall[], crates: Wall[], hazards: { x: number; y: number; w: number; h: number }[]): void {
+    let active = 0;
+    for (const c of crates) if (c.active) active++;
+    if (walls === this.sigWalls && active === this.sigActive && hazards === this.sigHazards && hazards.length === this.sigHazardCount) return;
+    this.sigWalls = walls; this.sigActive = active; this.sigHazards = hazards; this.sigHazardCount = hazards.length;
 
-    for (const obstacle of allObstacles) {
-      const startX = Math.floor(obstacle.x / this.gridSize);
-      const startY = Math.floor(obstacle.y / this.gridSize);
-      const endX = Math.ceil((obstacle.x + obstacle.w) / this.gridSize);
-      const endY = Math.ceil((obstacle.y + obstacle.h) / this.gridSize);
-
-      for (let y = startY; y < endY; y++) {
-        for (let x = startX; x < endX; x++) {
-          if (y >= 0 && y < this.gridHeight && x >= 0 && x < this.gridWidth) {
-            this.grid[y][x] = false;
-          }
-        }
-      }
-    }
-
+    this.grid.fill(1);
+    for (const o of walls) this.mark(o.x, o.y, o.w, o.h);
+    for (const o of crates) if (o.active) this.mark(o.x, o.y, o.w, o.h);
+    for (const h of hazards) this.mark(h.x, h.y, h.w, h.h);
     // Boundary padding
     for (let y = 0; y < this.gridHeight; y++) {
-      this.grid[y][0] = false;
-      this.grid[y][this.gridWidth - 1] = false;
+      this.grid[y * this.gridWidth] = 0;
+      this.grid[y * this.gridWidth + this.gridWidth - 1] = 0;
     }
     for (let x = 0; x < this.gridWidth; x++) {
-      this.grid[0][x] = false;
-      this.grid[this.gridHeight - 1][x] = false;
+      this.grid[x] = 0;
+      this.grid[(this.gridHeight - 1) * this.gridWidth + x] = 0;
     }
-  }
-
-  updateGridWithHazards(walls: Wall[], crates: Wall[], hazards: any[]): void {
-    this.updateGrid(walls, crates);
-
-    // Mark hazards as unwalkable
-    for (const hazard of hazards) {
-      const startX = Math.floor(hazard.x / this.gridSize);
-      const startY = Math.floor(hazard.y / this.gridSize);
-      const endX = Math.ceil((hazard.x + hazard.w) / this.gridSize); // Hazard uses w/h like Wall?
-      // Hazard definition in entities/Hazard.ts needed.
-      // Assuming x, y, w, h
-      const endY = Math.ceil((hazard.y + hazard.h) / this.gridSize);
-
-      for (let y = startY; y < endY; y++) {
-        for (let x = startX; x < endX; x++) {
-          if (y >= 0 && y < this.gridHeight && x >= 0 && x < this.gridWidth) {
-            this.grid[y][x] = false;
-          }
-        }
-      }
-    }
-  }
-
-  worldToGrid(pos: Vector): { x: number; y: number } {
-    return {
-      x: Math.floor(pos.x / this.gridSize),
-      y: Math.floor(pos.y / this.gridSize),
-    };
   }
 
   gridToWorld(gridX: number, gridY: number): Vector {
-    return new Vector(
-      gridX * this.gridSize + this.gridSize / 2,
-      gridY * this.gridSize + this.gridSize / 2
-    );
+    return new Vector(gridX * this.gridSize + this.gridSize / 2, gridY * this.gridSize + this.gridSize / 2);
   }
 
-  isWalkable(gridX: number, gridY: number): boolean {
-    if (gridX < 0 || gridX >= this.gridWidth || gridY < 0 || gridY >= this.gridHeight) {
-      return false;
+  isWalkable(gx: number, gy: number): boolean {
+    return gx >= 0 && gx < this.gridWidth && gy >= 0 && gy < this.gridHeight && this.grid[gy * this.gridWidth + gx] === 1;
+  }
+
+  private push(i: number): void {
+    const h = this.heap, f = this.f;
+    let k = this.heapSize++;
+    while (k > 0) {
+      const p = (k - 1) >> 1;
+      if (f[h[p]] <= f[i]) break;
+      h[k] = h[p];
+      k = p;
     }
-    return this.grid[gridY][gridX];
+    h[k] = i;
+  }
+
+  private pop(): number {
+    const h = this.heap, f = this.f;
+    const top = h[0];
+    const last = h[--this.heapSize];
+    let k = 0;
+    const n = this.heapSize;
+    while (true) {
+      let c = 2 * k + 1;
+      if (c >= n) break;
+      if (c + 1 < n && f[h[c + 1]] < f[h[c]]) c++;
+      if (f[h[c]] >= f[last]) break;
+      h[k] = h[c];
+      k = c;
+    }
+    if (n > 0) h[k] = last;
+    return top;
   }
 
   findPath(start: Vector, goal: Vector): Vector[] {
-    const startGrid = this.worldToGrid(start);
-    const goalGrid = this.worldToGrid(goal);
+    const gs = this.gridSize, W = this.gridWidth;
+    const sx = Math.floor(start.x / gs), sy = Math.floor(start.y / gs);
+    const gx = Math.floor(goal.x / gs), gy = Math.floor(goal.y / gs);
+    if (!this.isWalkable(sx, sy) || !this.isWalkable(gx, gy)) return [];
+    if (sx === gx && sy === gy) return [goal];
 
-    if (!this.isWalkable(startGrid.x, startGrid.y) || !this.isWalkable(goalGrid.x, goalGrid.y)) {
-      return [];
-    }
-
-    if (startGrid.x === goalGrid.x && startGrid.y === goalGrid.y) {
-      return [goal];
-    }
-
-    const openSet: PathNode[] = [];
-    const closedSet: Set<string> = new Set();
-
-    const startNode: PathNode = {
-      x: startGrid.x,
-      y: startGrid.y,
-      g: 0,
-      h: this.heuristic(startGrid.x, startGrid.y, goalGrid.x, goalGrid.y),
-      f: 0,
-      parent: null,
-    };
-    startNode.f = startNode.g + startNode.h;
-    openSet.push(startNode);
-
-    const directions = [
-      { dx: 0, dy: -1 }, { dx: 0, dy: 1 }, { dx: -1, dy: 0 }, { dx: 1, dy: 0 },
-      { dx: -1, dy: -1 }, { dx: 1, dy: -1 }, { dx: -1, dy: 1 }, { dx: 1, dy: 1 },
-    ];
+    this.state.fill(0);
+    this.heapSize = 0;
+    const s = sy * W + sx, goalI = gy * W + gx;
+    this.g[s] = 0;
+    this.f[s] = this.heuristic(sx, sy, gx, gy);
+    this.parent[s] = -1;
+    this.state[s] = 1;
+    this.push(s);
 
     let iterations = 0;
-    while (openSet.length > 0 && iterations < 500) {
+    while (this.heapSize > 0 && iterations < 500) {
+      const cur = this.pop();
+      if (this.state[cur] === 2) continue; // stale duplicate
       iterations++;
-      openSet.sort((a, b) => a.f - b.f);
-      const current = openSet.shift()!;
-      const currentKey = `${current.x},${current.y}`;
+      if (cur === goalI) return this.reconstructPath(cur);
+      this.state[cur] = 2;
+      const cx = cur % W, cy = (cur - cx) / W;
 
-      if (current.x === goalGrid.x && current.y === goalGrid.y) {
-        return this.reconstructPath(current);
-      }
-
-      closedSet.add(currentKey);
-
-      for (const dir of directions) {
-        const nx = current.x + dir.dx;
-        const ny = current.y + dir.dy;
-        const neighborKey = `${nx},${ny}`;
-
-        if (!this.isWalkable(nx, ny) || closedSet.has(neighborKey)) continue;
-
-        if (dir.dx !== 0 && dir.dy !== 0) {
-          if (!this.isWalkable(current.x + dir.dx, current.y) ||
-            !this.isWalkable(current.x, current.y + dir.dy)) continue;
-        }
-
-        const moveCost = dir.dx !== 0 && dir.dy !== 0 ? 1.414 : 1;
-        const g = current.g + moveCost;
-        const h = this.heuristic(nx, ny, goalGrid.x, goalGrid.y);
-
-        const existingIndex = openSet.findIndex(n => n.x === nx && n.y === ny);
-        if (existingIndex !== -1) {
-          if (g < openSet[existingIndex].g) {
-            openSet[existingIndex].g = g;
-            openSet[existingIndex].f = g + h;
-            openSet[existingIndex].parent = current;
-          }
-          continue;
-        }
-
-        openSet.push({ x: nx, y: ny, g, h, f: g + h, parent: current });
+      for (const [dx, dy] of DIRS) {
+        const nx = cx + dx, ny = cy + dy;
+        if (!this.isWalkable(nx, ny)) continue;
+        const ni = ny * W + nx;
+        if (this.state[ni] === 2) continue;
+        if (dx !== 0 && dy !== 0 && (!this.isWalkable(cx + dx, cy) || !this.isWalkable(cx, cy + dy))) continue;
+        const g = this.g[cur] + (dx !== 0 && dy !== 0 ? 1.414 : 1);
+        if (this.state[ni] === 1 && g >= this.g[ni]) continue;
+        this.g[ni] = g;
+        this.f[ni] = g + this.heuristic(nx, ny, gx, gy);
+        this.parent[ni] = cur;
+        this.state[ni] = 1;
+        this.push(ni);
       }
     }
-
     return [];
   }
 
@@ -192,24 +158,12 @@ export class PathFinding {
     return Math.max(dx, dy) + (Math.SQRT2 - 1) * Math.min(dx, dy);
   }
 
-  private reconstructPath(endNode: PathNode): Vector[] {
+  private reconstructPath(end: number): Vector[] {
     const path: Vector[] = [];
-    let current: PathNode | null = endNode;
-    while (current !== null) {
-      path.unshift(this.gridToWorld(current.x, current.y));
-      current = current.parent;
+    for (let i = end; i !== -1; i = this.parent[i]) {
+      const x = i % this.gridWidth;
+      path.push(this.gridToWorld(x, (i - x) / this.gridWidth));
     }
-    return path;
-  }
-
-  getRandomWalkablePosition(): Vector | null {
-    for (let i = 0; i < 100; i++) {
-      const gridX = Math.floor(Math.random() * this.gridWidth);
-      const gridY = Math.floor(Math.random() * this.gridHeight);
-      if (this.isWalkable(gridX, gridY)) {
-        return this.gridToWorld(gridX, gridY);
-      }
-    }
-    return null;
+    return path.reverse();
   }
 }

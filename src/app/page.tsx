@@ -1,5 +1,7 @@
 'use client';
 
+import { track } from '@vercel/analytics';
+import { MapPicker } from '@/components/MapPicker';
 import { Logger } from '@/lib/logging/Logger';
 import { useEffect, useRef, useCallback, useState, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
@@ -76,13 +78,26 @@ function DifficultyPick({ onPick, onBack }: { onPick: (d: AIDifficulty) => void;
   const root = useMenuNav(onBack);
   return (
     <main ref={root} className="min-h-dvh bg-[#050505] flex flex-col items-center justify-center p-4">
-      <h2 className="text-3xl md:text-4xl font-bold mb-6 text-white uppercase tracking-wider">Select Difficulty</h2>
+      <h2 className="text-3xl md:text-4xl font-bold mb-4 text-white uppercase tracking-wider">Select Difficulty</h2>
+      <MapPicker className="mb-4" />
       <div className="grid grid-cols-1 [@media(max-height:520px)]:grid-cols-2 gap-3 w-full max-w-xs [@media(max-height:520px)]:max-w-lg">
         {DIFFS.map(([d, label, cls], i) => (
           <button key={d} autoFocus={i === 0} onClick={() => onPick(d)} className={DIFF_BTN + cls}>{label}</button>
         ))}
         <button onClick={onBack} className="px-8 py-4 text-lg font-bold border-2 border-gray-600 text-gray-400 rounded-full hover:border-white hover:text-white transition-all duration-200 uppercase tracking-wider [@media(max-height:520px)]:col-span-2">Back</button>
       </div>
+    </main>
+  );
+}
+
+function LocalStart({ onStart, onBack }: { onStart: () => void; onBack: () => void }) {
+  const root = useMenuNav(onBack);
+  return (
+    <main ref={root} className="min-h-dvh bg-[#050505] flex flex-col items-center justify-center p-4 gap-4">
+      <h2 className="text-3xl md:text-4xl font-bold text-white uppercase tracking-wider">Local 2P</h2>
+      <MapPicker />
+      <button autoFocus onClick={onStart} className={DIFF_BTN + 'border-cyan-400 hover:bg-cyan-400 hover:text-black'}>Start</button>
+      <button onClick={onBack} className="px-8 py-3 text-lg font-bold border-2 border-gray-600 text-gray-400 rounded-full hover:border-white hover:text-white uppercase tracking-wider">Back</button>
     </main>
   );
 }
@@ -94,6 +109,7 @@ function GameContent() {
   const searchParams = useSearchParams();
   const joinCode = (searchParams.get('join') ?? '').toUpperCase();
   const [showAIDifficultySelect, setShowAIDifficultySelect] = useState(false);
+  const [showLocalStart, setShowLocalStart] = useState(false);
   const [showOnlineLobby, setShowOnlineLobby] = useState(() => ROOM_CODE_RE.test(joinCode)); // invite link opens the lobby
   const [quick, setQuick] = useState(false);
   const [aiDifficulty, setAIDifficulty] = useState<AIDifficulty>('medium');
@@ -258,7 +274,6 @@ function GameContent() {
           canvasRef.current,
           mode,
           { ...gameSettings, ...(cfg.settings as Partial<GameSettings>), swapSides: cfg.swap },
-          undefined,
           net,
           cfg.seed
         );
@@ -273,6 +288,7 @@ function GameContent() {
 
       gameRef.current.getInputManager().twinStick = twinStick;
       gameRef.current.start();
+      toast(`Map: ${gameRef.current.mapName}`, 'info', 2500);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentScreen, mode, aiDifficulty, matchNonce]);
@@ -434,7 +450,13 @@ function GameContent() {
       setShowOnlineLobby(true);
       return;
     }
-    setMode(selectedMode);
+    setShowLocalStart(true);
+  };
+
+  const startLocal = () => {
+    track('mode_started', { mode: 'local' });
+    setShowLocalStart(false);
+    setMode('local');
     resetPause();
     startGame();
   };
@@ -496,6 +518,7 @@ function GameContent() {
     if (first) difficulty = 'easy';
     setAIDifficulty(difficulty);
     setShowAIDifficultySelect(false);
+    track('mode_started', { mode: 'ai' });
     setMode('ai');
     startGame();
   };
@@ -521,6 +544,8 @@ function GameContent() {
         />
       );
     }
+
+    if (showLocalStart) return <LocalStart onStart={startLocal} onBack={() => setShowLocalStart(false)} />;
 
     // AI Difficulty Selection
     if (showAIDifficultySelect) {

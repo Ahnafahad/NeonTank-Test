@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { Toasts } from "@/components/Toasts";
+import { Analytics } from "@vercel/analytics/next";
 import { RegisterSW } from "@/components/RegisterSW";
 
 const geistSans = Geist({
@@ -39,6 +40,7 @@ export default function RootLayout({
         {children}
         <Toasts />
         <RegisterSW />
+        <Analytics />
       </body>
     </html>
   );

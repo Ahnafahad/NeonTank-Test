@@ -36,6 +36,34 @@ export interface GameScores {
 }
 
 export class RenderSystem {
+  /** Device pixels per world unit (set by Game before render); sizes the pre-rendered static layer. */
+  public scale = 1;
+  private layer: HTMLCanvasElement | null = null;
+  private layerWalls: Wall[] | null = null;
+  private layerHazards: Hazard[] | null = null;
+  private layerScale = 0;
+
+  /** Grid + hazards + indestructible walls never change within a match: draw them once to an offscreen canvas. */
+  private drawStatic(ctx: CanvasRenderingContext2D, walls: Wall[], hazards: Hazard[]): void {
+    const sc = Math.max(0.5, Math.round(this.scale * 4) / 4);
+    if (!this.layer || this.layerWalls !== walls || this.layerHazards !== hazards || this.layerScale !== sc) {
+      this.layer ??= document.createElement('canvas');
+      this.layer.width = Math.ceil(Constants.GAME_WIDTH * sc);
+      this.layer.height = Math.ceil(Constants.GAME_HEIGHT * sc);
+      const lc = this.layer.getContext('2d')!;
+      lc.setTransform(sc, 0, 0, sc, 0, 0);
+      lc.fillStyle = Constants.BACKGROUND_COLOR;
+      lc.fillRect(0, 0, Constants.GAME_WIDTH, Constants.GAME_HEIGHT);
+      this.drawGrid(lc);
+      for (const h of hazards) h.draw(lc);
+      for (const w of walls) w.draw(lc);
+      this.layerWalls = walls;
+      this.layerHazards = hazards;
+      this.layerScale = sc;
+    }
+    ctx.drawImage(this.layer, 0, 0, Constants.GAME_WIDTH, Constants.GAME_HEIGHT);
+  }
+
   /**
    * Main render method - draws all game elements to canvas
    */
@@ -47,29 +75,16 @@ export class RenderSystem {
     scores: GameScores,
     fx?: Fx
   ): void {
-    // Background
-    ctx.fillStyle = Constants.BACKGROUND_COLOR;
-    ctx.fillRect(0, 0, Constants.GAME_WIDTH, Constants.GAME_HEIGHT);
-
-    // Grid
-    this.drawGrid(ctx);
+    // Background, grid, hazards, walls (pre-rendered)
+    this.drawStatic(ctx, entities.walls, entities.hazards);
     fx?.drawUnder(ctx, entities.powerups);
-
-    // Draw Hazards
-    for (const h of entities.hazards) {
-      h.draw(ctx);
-    }
 
     for (const p of entities.pads) drawPad(ctx, p, '#b266ff');
     for (const l of entities.lasers) l.draw(ctx, entities.time, Constants.GAME_WIDTH, Constants.GAME_HEIGHT);
     for (const m of entities.mines) m.draw(ctx);
 
-    // Draw Map
-    for (const w of entities.walls) {
-      w.draw(ctx);
-    }
     for (const c of entities.crates) {
-      c.draw(ctx);
+      c.draw(ctx, false);
     }
 
     // Draw PowerUps

@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Toggle, Slider, Select } from '@/components/ui';
+import { MAP_VARIANTS, MAP_NAMES } from '@/engine/map/MapPresets';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import { useMenuNav } from '@/hooks/useMenuNav';
 import { INTRO_KEY, setFlag } from '@/lib/flags';
@@ -291,13 +292,7 @@ export function OptionsMenu({ onBack, isMobile = false, twinStick = false, onTwi
             <div className="space-y-4">
               <Select
                 label="Map Variant"
-                options={[
-                  { value: 'classic', label: 'Classic' },
-                  { value: 'maze', label: 'Maze' },
-                  { value: 'open', label: 'Open Arena' },
-                  { value: 'fortress', label: 'Fortress' },
-                  { value: 'random', label: 'Random' },
-                ]}
+                options={MAP_VARIANTS.map((v) => ({ value: v, label: MAP_NAMES[v] }))}
                 value={settings.mapVariant}
                 onChange={(v) => settings.updateSetting('mapVariant', v as typeof settings.mapVariant)}
               />
