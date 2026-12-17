@@ -17,9 +17,11 @@ A fully functional, **real-time**, browser tank duel in the existing neon style:
 - **Tutorial (79) is replaced by learn-as-you-play** (spec below).
 - **Database = Turso** (libSQL). It is touched only from Vercel API routes; there is no DB access from the client. Every "Supabase" mention elsewhere is replaced by Turso.
 - **No motion/tilt controls.**
-- **Unclear items — ask the owner before building them:**
-  - 19 and 20 (anonymous account, Google sign-in): their original purpose was stats and ranking, which are now out.
-  - 12 and 99 (error sinks): these are fine to build on Turso.
+- **Rule for anything unclear:** if the owner didn't reject it and it isn't ranking, it is approved. Build it without asking.
+  - 19 and 20 are approved:
+    - **19:** a device-bound anonymous id (UUID in `localStorage`) plus nickname.
+    - **20:** optional Google sign-in via Auth.js. It links the anonymous id so nickname and personal stats follow the player across devices.
+  - **Personal stats** (games played, wins, kills; private, shown only to that player, no leaderboard) are fine. They are not ranking.
 
 ## Hard rules
 - $0 only. Never sign up for, or configure, external services yourself. The owner creates accounts and sets env vars.
@@ -52,6 +54,7 @@ A fully functional, **real-time**, browser tank duel in the existing neon style:
 |-----|-----|-------------|
 | `CF_TURN_KEY_ID`, `CF_TURN_API_TOKEN` | Cloudflare Realtime TURN credentials (item 1) | yes |
 | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | Turso DB | yes |
+| `AUTH_SECRET`, `AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET` | Optional Google sign-in (item 20). The Google OAuth client is free. | yes |
 
 At the end of your run, print the exact list of env vars the owner still needs to set.
 
@@ -98,17 +101,20 @@ At the end of your run, print the exact list of env vars the owner still needs t
   - No separate screen, no text walls, no modal.
 
 ### Phase 4 — Public rooms and Quick Match (Turso)
-- **Items:** 12, 13, 14, 15, 99. Ask the owner about 19/20 first.
+- **Items:** 12, 13, 14, 15, 19, 20, 99.
 - **Client:** `@libsql/client`, used in Vercel route handlers only.
 - **Tables:**
   - `rooms(code TEXT PRIMARY KEY, host_name TEXT, is_public INT, players INT, max_players INT, mode TEXT, map TEXT, created_at INT, last_seen INT)`
   - `errors(id INTEGER PRIMARY KEY, at INT, kind TEXT, ua TEXT, detail TEXT)`. `detail` holds netlog stages and types only, with no addresses.
+  - `players(id TEXT PRIMARY KEY, google_sub TEXT UNIQUE, nickname TEXT, games INT, wins INT, kills INT, updated_at INT)`. Private personal stats, never listed publicly.
 - **Routes:**
   - `POST /api/rooms`: host upsert plus heartbeat every 10 s.
   - `GET /api/rooms`: public rooms with `last_seen > now - 30 s` and players below max.
   - `DELETE /api/rooms/[code]`.
   - `POST /api/quickmatch`: an atomic claim (`UPDATE rooms SET players=players+1 WHERE code=(SELECT … LIMIT 1) AND players<max_players RETURNING code`). If nothing is claimed, the client hosts a public room and waits.
   - `POST /api/errors`: rate-limited.
+  - `GET/POST /api/me`: read and update your own nickname and stats.
+- **Sign-in (20):** Auth.js (`next-auth`) with the Google provider. If the auth env vars are missing, hide the sign-in button.
 - **Polling:** only while the room list or Quick Match screen is open, every 3 s. Stay well inside Turso's free limits.
 - **Validation:** check every body. Cap the lengths: `host_name` at most 16 characters, `detail` at most 8 KB.
 
@@ -150,5 +156,6 @@ Use the `web-game-playtest` and `frontend-visual-qa` skills for screenshot check
 ## Owner to-do (tell them at the end of your run)
 1. Create a Cloudflare Realtime TURN key, then set `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` in Vercel.
 2. Create a Turso database and token, then set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` in Vercel.
-3. Optionally turn off Vercel Deployment Protection for previews, so phones can open preview links without a Vercel login.
-4. Review the `cloud-build` branch and merge it to `master`.
+3. Optionally create a Google OAuth client (free), then set `AUTH_SECRET`, `AUTH_GOOGLE_ID` and `AUTH_GOOGLE_SECRET` in Vercel.
+4. Optionally turn off Vercel Deployment Protection for previews, so phones can open preview links without a Vercel login.
+5. Review the `cloud-build` branch and merge it to `master`.

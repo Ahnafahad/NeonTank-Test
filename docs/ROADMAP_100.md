@@ -1,6 +1,6 @@
 # Neon Tank Duel — 100-item roadmap (approve / reject)
 
-**DECIDED 2026-12-18 by owner** — `[x]` in Y = approved, in N = rejected. No ranking/rating features at all (21–26 out). Item 79 (tutorial) is replaced by a short learn-as-you-play intro before the first AI game. Database = **Turso** (replaces every "Supabase" below).
+**DECIDED 2026-12-18 by owner** — `[x]` in Y = approved, in N = rejected. No ranking/rating features at all (21–26 out). Anything not rejected and not ranking = approved. Item 79 (tutorial) is replaced by a short learn-as-you-play intro before the first AI game. Database = **Turso** (replaces every "Supabase" below).
 All items keep the neon theme and stay at **$0/month** (free tiers only). Effort: S = < 2 h, M = half-day–1 day, L = multi-day.
 
 Free services this list assumes (only where an item says so):
