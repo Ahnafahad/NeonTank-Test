@@ -93,14 +93,11 @@ body {
   animation: neon-pulse 2s ease-in-out infinite;
 }
 
-/* Button hover glow */
-button:focus {
-  outline: none;
-}
-
-button:focus-visible {
+/* Visible keyboard / gamepad focus ring on everything focusable */
+:focus-visible {
   outline: 2px solid var(--neon-cyan);
   outline-offset: 2px;
+  box-shadow: 0 0 12px var(--neon-cyan);
 }
 
 /* Canvas styling */

@@ -59,7 +59,7 @@ export default function Select({
             hover:shadow-[0_0_15px_rgba(0,255,255,0.4),inset_0_0_15px_rgba(0,255,255,0.1)]
             hover:border-[#00ffff]
 
-            focus:outline-none
+            
             focus:shadow-[0_0_20px_rgba(0,255,255,0.5),inset_0_0_20px_rgba(0,255,255,0.15)]
             focus:border-[#00ffff]
 

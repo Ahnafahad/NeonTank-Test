@@ -1,7 +1,8 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { Toasts } from "@/components/Toasts";
+import { RegisterSW } from "@/components/RegisterSW";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -12,6 +13,8 @@ const geistMono = Geist_Mono({
   variable: "--font-geist-mono",
   subsets: ["latin"],
 });
+
+export const viewport: Viewport = { themeColor: "#00ffff", viewportFit: "cover" };
 
 export const metadata: Metadata = {
   title: "Neon Tank Duel",
@@ -35,6 +38,7 @@ export default function RootLayout({
       >
         {children}
         <Toasts />
+        <RegisterSW />
       </body>
     </html>
   );

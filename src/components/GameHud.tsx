@@ -101,12 +101,16 @@ function GameHudImpl({ gameRef, netRef, mode, p1Name, p2Name, isMobile, canPause
   const lan = mode === 'lan';
   const badge = net.route === 'relay' ? 'Relay' : net.route ? 'Direct' : '';
   const pingColor = net.rtt > 150 ? 'text-red-400' : net.rtt > 80 ? 'text-yellow-400' : 'text-green-400';
-  const btn = 'px-1.5 md:px-2 rounded border border-gray-600 hover:border-white hover:text-white transition-colors uppercase';
+  const btn = 'px-2 py-0.5 rounded border border-gray-600 hover:border-white hover:text-white transition-colors uppercase';
 
   return (
     <div
-      className="w-full px-3 md:px-4 py-1 flex justify-between items-start gap-2 shrink-0"
-      style={{ height: isMobile ? '70px' : '84px' }}
+      className="w-full py-1 flex justify-between items-start gap-2 shrink-0"
+      style={{
+        height: '84px',
+        paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
+        paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+      }}
     >
       <Side name={p1Name} color={Constants.PLAYER1_COLOR} hp={hud.p1Hp} max={hud.p1Max} fx={hud.p1Fx} ammoOn={hud.ammoOn} ammo={hud.p1Ammo} maxAmmo={hud.p1MaxAmmo} right={false} />
 
@@ -120,7 +124,7 @@ function GameHudImpl({ gameRef, netRef, mode, p1Name, p2Name, isMobile, canPause
           {hud.overtime ? 'OVERTIME: NEXT HIT WINS' : hud.suddenDeath ? 'SUDDEN DEATH!' : formatTime(hud.elapsedSec)}
           {hud.bestOf > 1 && <span className="text-gray-500"> · {isMobile ? 'Bo' : 'Best of '}{hud.bestOf} · R{hud.round}</span>}
         </div>
-        <div className="text-[11px] md:text-xs text-gray-500 flex items-center justify-center gap-1.5 md:gap-2 mt-0.5">
+        <div className="text-[11px] md:text-xs text-gray-500 flex items-center justify-center gap-1.5 md:gap-2 mt-1 mb-1">
           {lan && (
             <span className="flex items-center gap-1">
               <span className={pingColor}>{net.rtt} ms</span>

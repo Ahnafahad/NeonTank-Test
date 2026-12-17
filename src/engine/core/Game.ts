@@ -1,6 +1,6 @@
 // Main Game orchestrator (extracted from HTML game loop)
 import { Logger } from '@/lib/logging/Logger';
-import { Constants } from '../utils/Constants';
+import { Constants, setStartingHealth, setMaxBounces } from '../utils/Constants';
 import { Tank, TankControls, type WeaponType } from '../entities/Tank';
 import { Bullet, type BulletType } from '../entities/Bullet';
 import { PowerUp, POWERUP_TYPES } from '../entities/PowerUp';
@@ -121,6 +121,8 @@ export class Game {
   private ctx: CanvasRenderingContext2D;
   private inputManager: InputManager;
   private tankAI: TankAI | null = null;
+  private aiPassive = false; // learn-as-you-play: the AI stands still (and can't lose) until the intro ends
+  private introPowerUp: PowerUp | null = null;
   private networkManager: NetworkManager | null = null;
   private lanNetworkManager: LANNetworkManager | null = null;
   private assignedTankId: number | null = null;
@@ -279,6 +281,10 @@ export class Game {
       aiDifficulty: 'medium',
       ...settings,
     };
+
+    // Match-wide tunables read by entities (tank max health, default bullet bounces)
+    setStartingHealth(this.settings.startingHealth);
+    setMaxBounces(this.settings.maxBounces);
 
     // Initialize AI if in AI mode
     if (this.mode === 'ai') {
@@ -1425,7 +1431,11 @@ export class Game {
     this.tryDropMine(this.p1, p1Keys);
 
     // Get P2 input (AI or keyboard)
-    if (this.mode === 'ai' && this.tankAI) {
+    if (this.mode === 'ai' && this.aiPassive) {
+      this.p2.health = this.p2.maxHealth;
+      this.p2.aimInput = this.p2.angle;
+      p2Keys = {};
+    } else if (this.mode === 'ai' && this.tankAI) {
       const aiInput = this.tankAI.update(
         this.p2, this.p1, this.bullets, this.walls, this.crates, this.powerups, this.hazards, ring, this.mines
       );
@@ -1518,7 +1528,7 @@ export class Game {
 
     // PowerUp Spawner - use settings.powerupSpawnRate (in seconds)
     const powerupSpawnInterval = this.settings.powerupSpawnRate * 1000;
-    if (this.simTimeMs - this.lastPowerUpTime > powerupSpawnInterval) {
+    if (!this.aiPassive && this.simTimeMs - this.lastPowerUpTime > powerupSpawnInterval) {
       this.spawnPowerUp();
       this.lastPowerUpTime = this.simTimeMs;
     }
@@ -1934,6 +1944,44 @@ export class Game {
       overtime: this.settings.timeLimitEnabled && this.gameRulesSystem.getGameTime() >= this.settings.timeLimitSeconds * 1000,
       p1Mines: this.p1.mines, p2Mines: this.p2.mines,
       p1Dash: this.p1.dashCd === 0, p2Dash: this.p2.dashCd === 0,
+    };
+  }
+
+  /** Learn-as-you-play hooks (AI mode only). */
+  public setAIPassive(on: boolean): void {
+    this.aiPassive = on && this.mode === 'ai';
+  }
+
+  /** Drop one collectable shield a short drive ahead of P1 (nearest clear spot). */
+  public spawnIntroPowerUp(): void {
+    const { x, y } = this.p1.pos;
+    for (const d of [130, 100, 160, 70]) {
+      for (const a of [0, 0.8, -0.8, 1.6, -1.6, Math.PI]) {
+        const px = x + Math.cos(this.p1.angle + a) * d;
+        const py = y + Math.sin(this.p1.angle + a) * d;
+        if (px < 50 || py < 50 || px > Constants.GAME_WIDTH - 50 || py > Constants.GAME_HEIGHT - 50) continue;
+        if (this.walls.some((w) => w.isPointInside(px, py)) || this.crates.some((c) => c.isPointInside(px, py))) continue;
+        const pu = new PowerUp(px, py, 'SHIELD');
+        pu.netId = this.nextNetId++ & 0xffff;
+        pu.spawnTimer = 20;
+        this.powerups.push(pu);
+        this.introPowerUp = pu;
+        return;
+      }
+    }
+  }
+
+  /** What the intro needs to watch: P1 world position, shot fired, charge fraction, power-up state. */
+  public getIntroProbe() {
+    const t = this.p1;
+    return {
+      x: t.pos.x, y: t.pos.y,
+      shot: this.bullets.some((b) => b.ownerId === 1),
+      charge: Math.min(1, t.chargeLevel / t.chargeThreshold),
+      charging: this.settings.charging,
+      puSpawned: !!this.introPowerUp,
+      puTaken: !!this.introPowerUp && !this.powerups.includes(this.introPowerUp),
+      playing: this.state === 'playing' && this.countdown <= 0,
     };
   }
 

@@ -1,5 +1,5 @@
 // End-to-end P2P smoke test. Needs `npm run dev` on :3000 and internet (PeerJS cloud signaling).
-// Host opens Online -> Host; guest opens the invite link with simulated lag/jitter/loss.
+// Host opens Play a Friend -> Host; guest opens the invite link with simulated lag/jitter/loss.
 // Checks: both reach 'playing', guest's own tank moves immediately (prediction), and the
 // host-side sim sees the guest's tank move too.
 import assert from 'node:assert/strict';
@@ -20,7 +20,7 @@ try {
 
   // Host creates a room and reads the code
   await A.goto(BASE);
-  await A.getByRole('button', { name: /^Online$/ }).click();
+  await A.getByRole('button', { name: /Play a Friend/ }).click();
   await A.getByRole('button', { name: /HOST/ }).click();
   const codeEl = A.getByTestId('room-code');
   await codeEl.waitFor({ timeout: 30_000 });

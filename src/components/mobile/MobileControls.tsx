@@ -173,7 +173,8 @@ export default function MobileControls({
         <div
           className="shrink-0 flex items-center justify-center touch-none"
           style={{
-            width: '128px',
+            width: 'calc(128px + env(safe-area-inset-left))',
+            paddingLeft: 'env(safe-area-inset-left)',
             background: 'linear-gradient(to right, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
             borderRight: `1px solid ${localColor}4d`,
           }}
@@ -192,7 +193,9 @@ export default function MobileControls({
         <div
           className="shrink-0 flex flex-col items-center justify-center gap-2 touch-none"
           style={{
-            width: '128px',
+            // room for DASH + FIRE side by side with a margin, plus the notch / rounded-corner inset
+            width: 'calc(148px + env(safe-area-inset-right))',
+            paddingRight: 'env(safe-area-inset-right)',
             background: 'linear-gradient(to left, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
             borderLeft: `1px solid ${localColor}4d`,
           }}
@@ -283,7 +286,8 @@ export default function MobileControls({
       <div
         className="shrink-0 flex flex-col items-center justify-center gap-3 touch-none"
         style={{
-          width: '128px',
+          width: 'calc(128px + env(safe-area-inset-left))',
+          paddingLeft: 'env(safe-area-inset-left)',
           background: 'linear-gradient(to right, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
           borderRight: '1px solid #333',
         }}
@@ -311,7 +315,8 @@ export default function MobileControls({
       <div
         className="shrink-0 flex flex-col items-center justify-center gap-3 touch-none"
         style={{
-          width: '128px',
+          width: 'calc(128px + env(safe-area-inset-right))',
+          paddingRight: 'env(safe-area-inset-right)',
           background: 'linear-gradient(to left, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
           borderLeft: '1px solid #333',
         }}

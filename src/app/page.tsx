@@ -19,6 +19,12 @@ import { useWakeLock } from '@/hooks/useWakeLock';
 import { ROOM_CODE_RE } from '@/lib/socket/roomCode';
 import { LANLobby } from '@/components/menus/LANLobby';
 import { OptionsMenu } from '@/components/menus/OptionsMenu';
+import { HomeMenu } from '@/components/menus/HomeMenu';
+import { LearnIntro } from '@/components/LearnIntro';
+import { ControlsHint } from '@/components/ControlsHint';
+import { useServerConfig } from '@/hooks/useServerConfig';
+import { useMenuNav } from '@/hooks/useMenuNav';
+import { INTRO_KEY, getFlag, setFlag } from '@/lib/flags';
 import {
   createLANNetworkManager,
   destroyLANNetworkManager,
@@ -57,6 +63,29 @@ function Tally({ value, won, color }: { value: number; won: boolean; color: stri
   );
 }
 
+const DIFF_BTN = 'px-8 py-4 text-xl font-bold border-2 text-white rounded-full transition-all duration-200 uppercase tracking-wider ';
+const DIFFS: [AIDifficulty, string, string][] = [
+  ['easy', 'Easy', 'border-green-500 hover:bg-green-500 hover:shadow-[0_0_30px_rgba(34,197,94,0.5)]'],
+  ['medium', 'Medium', 'border-yellow-500 hover:bg-yellow-500 hover:text-black hover:shadow-[0_0_30px_rgba(234,179,8,0.5)]'],
+  ['hard', 'Hard', 'border-red-500 hover:bg-red-500 hover:shadow-[0_0_30px_rgba(239,68,68,0.5)]'],
+  ['expert', 'Expert', 'border-fuchsia-500 hover:bg-fuchsia-500 hover:shadow-[0_0_30px_rgba(217,70,239,0.5)]'],
+];
+
+function DifficultyPick({ onPick, onBack }: { onPick: (d: AIDifficulty) => void; onBack: () => void }) {
+  const root = useMenuNav(onBack);
+  return (
+    <main ref={root} className="min-h-dvh bg-[#050505] flex flex-col items-center justify-center p-4">
+      <h2 className="text-3xl md:text-4xl font-bold mb-6 text-white uppercase tracking-wider">Select Difficulty</h2>
+      <div className="grid grid-cols-1 [@media(max-height:520px)]:grid-cols-2 gap-3 w-full max-w-xs [@media(max-height:520px)]:max-w-lg">
+        {DIFFS.map(([d, label, cls], i) => (
+          <button key={d} autoFocus={i === 0} onClick={() => onPick(d)} className={DIFF_BTN + cls}>{label}</button>
+        ))}
+        <button onClick={onBack} className="px-8 py-4 text-lg font-bold border-2 border-gray-600 text-gray-400 rounded-full hover:border-white hover:text-white transition-all duration-200 uppercase tracking-wider [@media(max-height:520px)]:col-span-2">Back</button>
+      </div>
+    </main>
+  );
+}
+
 function GameContent() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
@@ -88,6 +117,8 @@ function GameContent() {
   const [paused, setPaused] = useState(false); // the player's own pause (local / AI only)
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [canFullscreen, setCanFullscreen] = useState(false);
+  const [intro, setIntro] = useState(false); // learn-as-you-play is running (first Practice vs AI game only)
+  const config = useServerConfig();
   const swapRef = useRef(false); // offline rematch: trade spawn sides every other match
   const leaveFromPause = useRef(false);
   const orientation = useOrientation();
@@ -301,6 +332,7 @@ function GameContent() {
   }, [goToMainMenu]);
 
   const handleLeave = () => {
+    setIntro(false);
     resetPause();
     if (mode === 'lan') leaveOnline();
     else goToMainMenu();
@@ -318,6 +350,7 @@ function GameContent() {
 
   // Fresh match with the same mode/settings (pause menu Restart, offline Rematch)
   const restart = () => {
+    setIntro(false);
     gameRef.current?.destroy();
     gameRef.current = null;
     resetPause();
@@ -426,8 +459,18 @@ function GameContent() {
     startGame();
   };
 
+  // Phase 4: Quick Match (Turso-backed matchmaking) plugs in here. Only reachable when /api/config says turso is on.
+  const handleQuickMatch = () => {
+    toast('Quick Match is coming soon. Try Play a Friend for now.');
+  };
+
   const handleStartAIGame = (difficulty: AIDifficulty) => {
     swapRef.current = false;
+    // First ever Practice game: it is the tutorial (learn-as-you-play), against an EASY AI
+    const first = !getFlag(INTRO_KEY);
+    if (first) setFlag(INTRO_KEY);
+    setIntro(first);
+    if (first) difficulty = 'easy';
     setAIDifficulty(difficulty);
     setShowAIDifficultySelect(false);
     setMode('ai');
@@ -457,114 +500,37 @@ function GameContent() {
 
     // AI Difficulty Selection
     if (showAIDifficultySelect) {
-      return (
-        <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4">
-          <h2 className="text-3xl md:text-4xl font-bold mb-8 text-white uppercase tracking-wider">
-            Select Difficulty
-          </h2>
-
-          <div className="flex flex-col gap-4 w-full max-w-xs">
-            <button
-              onClick={() => handleStartAIGame('easy')}
-              className="px-8 py-4 text-xl font-bold border-2 border-green-500 text-white rounded-full hover:bg-green-500 hover:shadow-[0_0_30px_rgba(34,197,94,0.5)] transition-all duration-200 uppercase tracking-wider"
-            >
-              Easy
-            </button>
-
-            <button
-              onClick={() => handleStartAIGame('medium')}
-              className="px-8 py-4 text-xl font-bold border-2 border-yellow-500 text-white rounded-full hover:bg-yellow-500 hover:text-black hover:shadow-[0_0_30px_rgba(234,179,8,0.5)] transition-all duration-200 uppercase tracking-wider"
-            >
-              Medium
-            </button>
-
-            <button
-              onClick={() => handleStartAIGame('hard')}
-              className="px-8 py-4 text-xl font-bold border-2 border-red-500 text-white rounded-full hover:bg-red-500 hover:shadow-[0_0_30px_rgba(239,68,68,0.5)] transition-all duration-200 uppercase tracking-wider"
-            >
-              Hard
-            </button>
-
-            <button
-              onClick={() => handleStartAIGame('expert')}
-              className="px-8 py-4 text-xl font-bold border-2 border-fuchsia-500 text-white rounded-full hover:bg-fuchsia-500 hover:shadow-[0_0_30px_rgba(217,70,239,0.5)] transition-all duration-200 uppercase tracking-wider"
-            >
-              Expert
-            </button>
-
-            <button
-              onClick={() => setShowAIDifficultySelect(false)}
-              className="px-8 py-4 text-lg font-bold border-2 border-gray-600 text-gray-400 rounded-full hover:border-white hover:text-white transition-all duration-200 uppercase tracking-wider mt-4"
-            >
-              Back
-            </button>
-          </div>
-        </div>
-      );
+      return <DifficultyPick onPick={handleStartAIGame} onBack={() => setShowAIDifficultySelect(false)} />;
     }
 
     return (
-      <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4">
-        <h1 className="text-4xl md:text-6xl font-bold mb-12 text-center tracking-widest bg-gradient-to-r from-[#00ffff] to-[#ff8800] bg-clip-text text-transparent drop-shadow-lg animate-pulse">
-          NEON TANK DUEL
-        </h1>
-
-        <div className="flex flex-col gap-4 w-full max-w-xs">
-          <button
-            onClick={() => handleStartGame('ai')}
-            className="px-8 py-4 text-xl font-bold border-2 border-[#00ffff] text-white rounded-full hover:bg-[#00ffff] hover:text-black hover:shadow-[0_0_30px_#00ffff] transition-all duration-200 uppercase tracking-wider"
-          >
-            Play vs AI
-          </button>
-
-          <button
-            onClick={() => handleStartGame('local')}
-            className="px-8 py-4 text-xl font-bold border-2 border-[#ff8800] text-white rounded-full hover:bg-[#ff8800] hover:shadow-[0_0_30px_#ff8800] transition-all duration-200 uppercase tracking-wider"
-          >
-            Local 2 Players
-          </button>
-
-          <button
-            onClick={() => handleStartGame('lan')}
-            className="px-8 py-4 text-xl font-bold border-2 border-purple-500 text-white rounded-full hover:bg-purple-500 hover:shadow-[0_0_30px_rgba(168,85,247,0.5)] transition-all duration-200 uppercase tracking-wider"
-          >
-            Online
-          </button>
-
-          <button
-            onClick={() => setScreen('options')}
-            className="px-8 py-4 text-xl font-bold border-2 border-gray-500 text-gray-400 rounded-full hover:border-white hover:text-white transition-all duration-200 uppercase tracking-wider"
-          >
-            Options
-          </button>
-        </div>
-
-        <div className="mt-12 text-gray-500 text-center text-sm">
-          <p className="mb-1">Player 1: WASD + SPACE</p>
-          <p>Player 2: Arrows + ENTER</p>
-          <p className="mt-1">Online: WASD + SPACE</p>
-        </div>
-
-        <label className="mt-6 flex items-center gap-2 text-sm text-gray-400">
-          Nickname
-          <input
-            value={nick}
-            maxLength={NICK_MAX}
-            onChange={(e) => setNick(e.target.value)}
-            onBlur={() => setNick(setNickname(nick))}
-            onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-            placeholder="Player"
-            data-testid="nickname"
-            className="w-36 px-3 py-1 bg-black border border-gray-600 rounded-lg text-white text-center focus:border-cyan-400 outline-none"
-          />
-        </label>
-      </div>
+      <HomeMenu
+        quickMatch={config.turso}
+        nick={nick}
+        onNick={setNick}
+        onNickCommit={() => setNick(setNickname(nick))}
+        onQuickMatch={handleQuickMatch}
+        onFriend={() => handleStartGame('lan')}
+        onAI={() => handleStartGame('ai')}
+        onLocal={() => handleStartGame('local')}
+        onOptions={() => setScreen('options')}
+      />
     );
   }
 
   // Options Screen
   if (currentScreen === 'options') {
-    return <OptionsMenu onBack={goToMainMenu} />;
+    return (
+      <OptionsMenu
+        onBack={goToMainMenu}
+        isMobile={isMobile}
+        twinStick={twinStick}
+        onTwinStick={(on) => {
+          setTwinStick(on);
+          try { localStorage.setItem('ntd.twinStick', on ? '1' : '0'); } catch { /* storage blocked */ }
+        }}
+      />
+    );
   }
 
   // Game Over Screen
@@ -665,6 +631,10 @@ function GameContent() {
           </div>
         </div>
       )}
+      {mode === 'ai' && intro && !portraitBlock && (
+        <LearnIntro gameRef={gameRef} canvasRef={canvasRef} isMobile={isMobile} onDone={() => setIntro(false)} />
+      )}
+      {(mode === 'local' || mode === 'lan') && !portraitBlock && <ControlsHint key={matchNonce} mode={mode} isMobile={isMobile} />}
       {portraitBlock && (
         <div role="status" className="absolute inset-0 z-[60] flex flex-col items-center justify-center bg-black/90 text-center p-6">
           <div className="text-5xl mb-4" aria-hidden>&#x21BB;</div>

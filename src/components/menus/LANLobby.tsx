@@ -4,6 +4,9 @@ import { getNetlog, subscribeNetlog } from '../../lib/socket/netlog';
 import { ROOM_CODE_LEN, ROOM_CODE_RE, cleanRoomCode } from '../../lib/socket/roomCode';
 import { getNickname } from '../../lib/identity';
 import { checkNetwork, describeCheck } from '../../lib/socket/netcheck';
+import { useMenuNav } from '../../hooks/useMenuNav';
+import { toast } from '../Toasts';
+import QRCode from 'qrcode';
 
 interface LANLobbyProps {
   onBack: () => void;
@@ -13,8 +16,8 @@ interface LANLobbyProps {
 
 type LobbyMode = 'select' | 'host' | 'join';
 
-const CARD = 'flex flex-col items-center p-12 bg-gradient-to-br from-gray-900 to-gray-800 border-2 border-gray-700 rounded-xl w-full max-w-md';
-const BACK_BTN = 'mt-8 px-8 py-3 text-lg font-bold border-2 border-gray-600 text-gray-400 rounded-full hover:border-white hover:text-white transition-all uppercase';
+const CARD = 'flex flex-col items-center p-6 sm:p-10 [@media(max-height:520px)]:p-4 bg-gradient-to-br from-gray-900 to-gray-800 border-2 border-gray-700 rounded-xl w-full max-w-md';
+const BACK_BTN = 'mt-6 [@media(max-height:520px)]:mt-3 px-8 py-3 text-lg font-bold border-2 border-gray-600 text-gray-400 rounded-full hover:border-white hover:text-white transition-all uppercase';
 
 interface ConnectionLogPanelProps {
   expanded: boolean;
@@ -50,7 +53,7 @@ const ConnectionLogPanel: React.FC<ConnectionLogPanelProps> = ({ expanded, onTog
   };
 
   return (
-    <div className="w-full max-w-md mt-6 flex flex-col items-center">
+    <div className="w-full max-w-md mt-6 [@media(max-height:520px)]:mt-2 flex flex-col items-center">
       <button
         type="button"
         onClick={onToggle}
@@ -84,12 +87,74 @@ const ConnectionLogPanel: React.FC<ConnectionLogPanelProps> = ({ expanded, onTog
   );
 };
 
+/** Invite link as QR code + Share + Copy. "Copied" is only ever shown after a copy actually succeeded. */
+const InviteShare: React.FC<{ link: string }> = ({ link }) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | null>(null);
+  const [canShare, setCanShare] = useState(false);
+  useEffect(() => setCanShare(typeof navigator !== 'undefined' && typeof navigator.share === 'function'), []);
+  useEffect(() => () => { if (timer.current !== null) clearTimeout(timer.current); }, []);
+  useEffect(() => {
+    // Black modules on neon cyan: scans like a normal code but fits the look
+    const c = canvasRef.current;
+    if (!c) return;
+    QRCode.toCanvas(c, link, { margin: 2, width: 176, color: { dark: '#050505', light: '#00ffff' } })
+      .then(() => { c.style.width = c.style.height = ''; }) // the lib pins a pixel size; let CSS size it
+      .catch(() => {});
+  }, [link]);
+
+  const flash = () => {
+    setCopied(true);
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setCopied(false), 2000);
+  };
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(link);
+      return flash();
+    } catch { /* fall through to the manual path */ }
+    const el = inputRef.current;
+    el?.focus();
+    el?.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { /* not allowed */ }
+    if (ok) flash();
+    else toast('Could not copy automatically. The link is selected: press Ctrl+C.', 'error');
+  };
+  const share = () => {
+    navigator.share({ title: 'Neon Tank Duel', text: 'Play me in Neon Tank Duel!', url: link }).catch(() => { /* cancelled */ });
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-3 w-full">
+      <canvas ref={canvasRef} data-testid="invite-qr" aria-label="QR code for the invite link" role="img" className="w-[176px] h-[176px] [@media(max-height:520px)]:w-[128px] [@media(max-height:520px)]:h-[128px] rounded-lg border-2 border-[#00ffff] shadow-[0_0_20px_rgba(0,255,255,0.45)]" />
+      <input
+        ref={inputRef}
+        readOnly
+        value={link}
+        aria-label="Invite link"
+        onFocus={(e) => e.currentTarget.select()}
+        className="w-full px-3 py-1.5 text-xs text-center bg-black border border-gray-700 rounded-lg text-gray-300"
+      />
+      <div className="flex gap-2 flex-wrap justify-center">
+        {canShare && (
+          <button onClick={share} className="px-5 py-2 text-sm font-bold border-2 border-[#00ffff] text-white rounded-full hover:bg-[#00ffff] hover:text-black transition-all uppercase tracking-wider">Share</button>
+        )}
+        <button onClick={copy} className="px-5 py-2 text-sm font-bold border-2 border-blue-500 text-white rounded-full hover:bg-blue-500 transition-all uppercase tracking-wider">
+          {copied ? 'Copied!' : 'Copy link'}
+        </button>
+      </div>
+    </div>
+  );
+};
+
 export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initialCode }) => {
   const validInitial = initialCode && ROOM_CODE_RE.test(initialCode) ? initialCode : '';
   const [mode, setMode] = useState<LobbyMode>(validInitial ? 'join' : 'select');
   const [inputCode, setInputCode] = useState(validInitial);
   const [countdown, setCountdown] = useState<number | null>(null);
-  const [copied, setCopied] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [nick, setNick] = useState('');
   useEffect(() => setNick(getNickname()), []);
@@ -98,8 +163,9 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   const { state, startHosting, joinGame, disconnect, getServer, getClient, readyUp, releaseConnection } = useLANMultiplayer();
   const hasCalledReadyRef = useRef(false);
   const startedRef = useRef(false);
-  const copiedTimerRef = useRef<number | null>(null);
   const codeInputRef = useRef<HTMLInputElement>(null);
+  const handleBackRef = useRef<() => void>(() => {});
+  const root = useMenuNav<HTMLDivElement>(() => handleBackRef.current());
 
   const connectAsGuest = (code: string) => {
     joinGame(code).catch(() => {
@@ -155,10 +221,6 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
     }
   }, [countdown, state.role, onGameStart, getServer, getClient, releaseConnection]);
 
-  useEffect(() => () => {
-    if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
-  }, []);
-
   const resetLocal = () => {
     hasCalledReadyRef.current = false;
     startedRef.current = false;
@@ -192,6 +254,8 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
     }
   };
 
+  handleBackRef.current = handleBack;
+
   const handleCodeInput = (value: string) => {
     setInputCode(cleanRoomCode(value));
   };
@@ -203,18 +267,6 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
     } catch {
       setCheck({ text: 'Network check failed to run in this browser.', ok: false });
     }
-  };
-
-  const copyInvite = async () => {
-    const link = `${window.location.origin}/?join=${state.roomCode}`;
-    try {
-      await navigator.clipboard.writeText(link);
-    } catch {
-      window.prompt('Copy this invite link:', link);
-    }
-    setCopied(true);
-    if (copiedTimerRef.current !== null) clearTimeout(copiedTimerRef.current);
-    copiedTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
   };
 
   const failed = state.status === 'error' || state.status === 'disconnected';
@@ -233,10 +285,10 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   // Mode selection screen
   if (mode === 'select') {
     return (
-      <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4">
+      <div ref={root} className="min-h-dvh bg-[#050505] flex flex-col items-center justify-center p-4 py-8">
         <h1 className="text-4xl md:text-5xl font-black text-white uppercase tracking-wider mb-2 text-center"
             style={{ textShadow: '0 0 20px rgba(59, 130, 246, 0.8)' }}>
-          ONLINE
+          PLAY A FRIEND
         </h1>
         <p className="text-gray-400 text-lg mb-12 text-center">
           Play a friend anywhere. Direct connection, no account needed.
@@ -286,8 +338,8 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   // Host mode
   if (mode === 'host') {
     return (
-      <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4">
-        <h1 className="text-3xl md:text-4xl font-bold text-white uppercase tracking-wider mb-8">HOST A GAME</h1>
+      <div ref={root} className="min-h-dvh bg-[#050505] flex flex-col items-center justify-center p-4 py-8">
+        <h1 className="text-3xl md:text-4xl font-bold text-white uppercase tracking-wider mb-4 [@media(max-height:520px)]:hidden">HOST A GAME</h1>
 
         {state.status === 'connecting' && (
           <div className={CARD}>
@@ -297,26 +349,24 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
         )}
 
         {state.status === 'connected' && countdown === null && (
-          <div className={CARD}>
-            <div className="mb-8 text-center">
+          <div className={`${CARD} [@media(max-height:520px)]:grid [@media(max-height:520px)]:grid-cols-2 [@media(max-height:520px)]:max-w-2xl [@media(max-height:520px)]:gap-x-8 [@media(max-height:520px)]:items-center`}>
+            <div className="mb-4 text-center">
               <div className="text-gray-400 text-lg mb-4">Room code</div>
-              <div data-testid="room-code" className="text-5xl sm:text-6xl font-black text-blue-500 tracking-[0.15em] mb-4 break-all"
+              <div data-testid="room-code" className="text-[clamp(1.75rem,8.5vw,3.25rem)] whitespace-nowrap font-black text-blue-500 tracking-[0.08em] mb-2"
                    style={{ textShadow: '0 0 30px rgba(59, 130, 246, 0.6)' }}>
                 {state.roomCode}
               </div>
-              <button
-                onClick={copyInvite}
-                className="px-5 py-2 text-sm font-bold border-2 border-blue-500 text-white rounded-full hover:bg-blue-500 transition-all uppercase tracking-wider"
-              >
-                {copied ? 'Copied!' : 'Copy invite link'}
-              </button>
+            </div>
+            <div className="w-full mb-4 [@media(max-height:520px)]:col-start-2 [@media(max-height:520px)]:row-start-1 [@media(max-height:520px)]:row-span-2 [@media(max-height:520px)]:mb-0">
+              <InviteShare link={`${typeof window !== 'undefined' ? window.location.origin : ''}/?join=${state.roomCode}`} />
             </div>
 
             <div className="flex flex-col items-center">
-              <div className="w-10 h-10 border-4 border-gray-700 border-t-blue-500 rounded-full animate-spin mb-4"></div>
+              <div className="w-8 h-8 border-4 border-gray-700 border-t-blue-500 rounded-full animate-spin mb-2"></div>
               <div className="text-gray-400">
                 {state.guestId ? 'Opponent connected, getting ready...' : 'Waiting for opponent...'}
               </div>
+              {state.guestId && state.latency > 0 && <div className="text-green-500 text-sm mt-2">Ping: {state.latency}ms</div>}
               {state.error && <div role="alert" className="mt-3 text-red-300 text-sm text-center">{state.error}</div>}
             </div>
           </div>
@@ -354,14 +404,14 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
 
   // Join mode
   return (
-    <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4">
+    <div ref={root} className="min-h-dvh bg-[#050505] flex flex-col items-center justify-center p-4 py-8">
       <h1 className="text-3xl md:text-4xl font-bold text-white uppercase tracking-wider mb-8">JOIN A GAME</h1>
 
       {state.status === 'idle' && (
         <div className={CARD}>
           <div className="text-gray-400 text-lg mb-6">Enter room code</div>
 
-          <div className="flex gap-2 mb-8 cursor-text" onClick={() => codeInputRef.current?.focus()}>
+          <div className="relative flex gap-2 mb-8 cursor-text rounded-lg focus-within:shadow-[0_0_0_2px_#00ffff,0_0_16px_#00ffff]">
             {Array.from({ length: ROOM_CODE_LEN }, (_, index) => (
               <div
                 key={index}
@@ -370,8 +420,6 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
                 {inputCode[index] || ''}
               </div>
             ))}
-          </div>
-
           <input
             ref={codeInputRef}
             type="text"
@@ -388,8 +436,9 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
             maxLength={ROOM_CODE_LEN}
             autoFocus
             aria-label="Room code"
-            className="absolute opacity-0 w-1 h-1"
+            className="absolute inset-0 w-full h-full bg-transparent text-transparent caret-transparent selection:bg-transparent rounded-lg"
           />
+          </div>
 
           <button
             onClick={handleJoinGame}

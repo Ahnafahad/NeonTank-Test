@@ -4,25 +4,31 @@ import { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Toggle, Slider, Select } from '@/components/ui';
 import { useSettingsStore } from '@/store/useSettingsStore';
+import { useMenuNav } from '@/hooks/useMenuNav';
+import { INTRO_KEY, setFlag } from '@/lib/flags';
+import { toast } from '@/components/Toasts';
 
 interface OptionsMenuProps {
   onBack: () => void;
+  isMobile?: boolean; // touch devices get the aiming-style choice
+  twinStick?: boolean;
+  onTwinStick?: (on: boolean) => void;
 }
 
-type SectionKey = 'gameplay' | 'graphics' | 'map' | 'audio' | 'advanced';
+type SectionKey = 'gameplay' | 'graphics' | 'map' | 'audio' | 'rules';
 
 const sectionLabels: Record<SectionKey, string> = {
   gameplay: 'Gameplay',
   graphics: 'Graphics',
   map: 'Map',
   audio: 'Audio',
-  advanced: 'Advanced',
+  rules: 'Match rules',
 };
 
-export function OptionsMenu({ onBack }: OptionsMenuProps) {
-  const [expandedSections, setExpandedSections] = useState<Set<SectionKey>>(
-    new Set(['gameplay'])
-  );
+export function OptionsMenu({ onBack, isMobile = false, twinStick = false, onTwinStick }: OptionsMenuProps) {
+  const root = useMenuNav<HTMLDivElement>(onBack);
+  const [advanced, setAdvanced] = useState(false);
+  const [expandedSections, setExpandedSections] = useState<Set<SectionKey>>(new Set());
 
   const settings = useSettingsStore();
 
@@ -39,7 +45,7 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
   };
 
   return (
-    <div className="fixed inset-0 flex flex-col bg-gray-950 overflow-hidden">
+    <div ref={root} className="fixed inset-0 flex flex-col bg-gray-950 overflow-hidden">
       {/* Background glow */}
       <div className="absolute inset-0 overflow-hidden pointer-events-none">
         <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[800px] h-[400px] bg-pink-500/10 rounded-full blur-[120px]" />
@@ -53,12 +59,13 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
         className="relative z-10 flex items-center justify-between p-4 md:p-6 border-b border-cyan-500/20"
       >
         <button
+          autoFocus
           onClick={onBack}
           className="
             flex items-center gap-2 px-4 py-2
             text-sm font-medium text-gray-400
             hover:text-white transition-colors
-            focus:outline-none focus:text-white
+            focus:text-white
           "
         >
           <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -77,6 +84,54 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
       {/* Scrollable Content */}
       <div className="relative z-10 flex-1 overflow-y-auto px-4 py-6 md:px-6">
         <div className="max-w-2xl mx-auto space-y-4">
+          {/* Basic: the few things most players ever change */}
+          <section aria-label="Basic options" className="bg-gray-900/60 border border-cyan-500/30 rounded-xl p-4 space-y-4">
+            <Toggle label="Sound effects" value={settings.soundEffects} onChange={(v) => settings.updateSetting('soundEffects', v)} />
+            <Toggle label="Music" value={settings.musicEnabled} onChange={(v) => settings.updateSetting('musicEnabled', v)} />
+            <Toggle
+              label="Reduce effects (no shake, flashes or confetti)"
+              value={settings.reduceEffects}
+              onChange={(v) => settings.updateSetting('reduceEffects', v)}
+            />
+            <Select
+              label="Match format"
+              options={[
+                { value: '1', label: 'Single round' },
+                { value: '3', label: 'Best of 3' },
+                { value: '5', label: 'Best of 5' },
+              ]}
+              value={String(settings.bestOf)}
+              onChange={(v) => settings.updateSetting('bestOf', Number(v))}
+            />
+            {isMobile && onTwinStick && (
+              <Toggle label="Twin-stick aiming (second stick aims)" value={twinStick} onChange={onTwinStick} />
+            )}
+          </section>
+
+          <button
+            type="button"
+            onClick={() => {
+              setFlag(INTRO_KEY, false);
+              toast('The intro will play in your next Practice vs AI game.');
+            }}
+            className="text-sm text-cyan-300 underline underline-offset-4 hover:text-white"
+          >
+            Replay intro
+          </button>
+
+          {/* Advanced: collapsed by default */}
+          <button
+            type="button"
+            onClick={() => setAdvanced((v) => !v)}
+            aria-expanded={advanced}
+            aria-controls="advanced-options"
+            className="w-full flex items-center justify-between p-4 rounded-xl border border-pink-500/40 bg-pink-500/5 text-left font-bold tracking-wider text-pink-300 hover:bg-pink-500/10 transition-colors"
+          >
+            <span>ADVANCED</span>
+            <span aria-hidden>{advanced ? '▾' : '▸'}</span>
+          </button>
+          {advanced && (
+          <div id="advanced-options" className="space-y-4">
           {/* Gameplay Section */}
           <CollapsibleSection
             title={sectionLabels.gameplay}
@@ -115,11 +170,6 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
                 valueFormatter={(v) => `${v} HP`}
               />
               <Toggle
-                label="Bullet Ricochet"
-                value={settings.bulletRicochet}
-                onChange={(v) => settings.updateSetting('bulletRicochet', v)}
-              />
-              <Toggle
                 label="Recoil"
                 value={settings.recoil}
                 onChange={(v) => settings.updateSetting('recoil', v)}
@@ -132,11 +182,6 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
                 value={settings.gameSpeed}
                 onChange={(v) => settings.updateSetting('gameSpeed', v)}
                 valueFormatter={(v) => `${v.toFixed(1)}x`}
-              />
-              <Toggle
-                label="Low Gravity"
-                value={settings.lowGravity}
-                onChange={(v) => settings.updateSetting('lowGravity', v)}
               />
               <Slider
                 label="Max Bounces"
@@ -157,11 +202,6 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
           >
             <div className="space-y-4">
               <Toggle
-                label="Reduce Effects (no shake, flashes, hit-stop, confetti, vignette)"
-                value={settings.reduceEffects}
-                onChange={(v) => settings.updateSetting('reduceEffects', v)}
-              />
-              <Toggle
                 label="Particle Effects"
                 value={settings.particleEffects}
                 onChange={(v) => settings.updateSetting('particleEffects', v)}
@@ -175,28 +215,6 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
                 label="Screen Shake"
                 value={settings.screenShake}
                 onChange={(v) => settings.updateSetting('screenShake', v)}
-              />
-              <Select
-                label="Weather"
-                options={[
-                  { value: 'none', label: 'None' },
-                  { value: 'rain', label: 'Rain' },
-                  { value: 'snow', label: 'Snow' },
-                  { value: 'fog', label: 'Fog' },
-                ]}
-                value={settings.weather}
-                onChange={(v) => settings.updateSetting('weather', v as typeof settings.weather)}
-              />
-              <Select
-                label="Colorblind Mode"
-                options={[
-                  { value: 'none', label: 'Off' },
-                  { value: 'protanopia', label: 'Protanopia' },
-                  { value: 'deuteranopia', label: 'Deuteranopia' },
-                  { value: 'tritanopia', label: 'Tritanopia' },
-                ]}
-                value={settings.colorblindMode}
-                onChange={(v) => settings.updateSetting('colorblindMode', v as typeof settings.colorblindMode)}
               />
               <Slider
                 label="Trail Length"
@@ -290,11 +308,6 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
             onToggle={() => toggleSection('audio')}
           >
             <div className="space-y-4">
-              <Toggle
-                label="Music"
-                value={settings.musicEnabled}
-                onChange={(v) => settings.updateSetting('musicEnabled', v)}
-              />
               <Slider
                 label="Music Volume"
                 min={0}
@@ -303,11 +316,6 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
                 onChange={(v) => settings.updateSetting('musicVolume', v)}
                 disabled={!settings.musicEnabled}
                 valueFormatter={(v) => `${v}%`}
-              />
-              <Toggle
-                label="Sound Effects"
-                value={settings.soundEffects}
-                onChange={(v) => settings.updateSetting('soundEffects', v)}
               />
               <Slider
                 label="SFX Volume"
@@ -323,21 +331,11 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
 
           {/* Advanced Section */}
           <CollapsibleSection
-            title={sectionLabels.advanced}
-            isExpanded={expandedSections.has('advanced')}
-            onToggle={() => toggleSection('advanced')}
+            title={sectionLabels.rules}
+            isExpanded={expandedSections.has('rules')}
+            onToggle={() => toggleSection('rules')}
           >
             <div className="space-y-4">
-              <Toggle
-                label="Minimap"
-                value={settings.minimap}
-                onChange={(v) => settings.updateSetting('minimap', v)}
-              />
-              <Toggle
-                label="Kill Cam"
-                value={settings.killcam}
-                onChange={(v) => settings.updateSetting('killcam', v)}
-              />
               <Toggle
                 label="Time Limit Enabled"
                 value={settings.timeLimitEnabled}
@@ -357,18 +355,11 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
                   return seconds > 0 ? `${minutes}:${seconds.toString().padStart(2, '0')}` : `${minutes} min`;
                 }}
               />
-              <Select
-                label="Match Format"
-                options={[
-                  { value: '1', label: 'Single round' },
-                  { value: '3', label: 'Best of 3' },
-                  { value: '5', label: 'Best of 5' },
-                ]}
-                value={String(settings.bestOf)}
-                onChange={(v) => settings.updateSetting('bestOf', Number(v))}
-              />
             </div>
           </CollapsibleSection>
+
+          </div>
+          )}
 
           {/* Restore Defaults Button */}
           <motion.button
@@ -384,7 +375,7 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
               transition-all duration-200
               hover:bg-pink-500/20 hover:border-pink-500/50
               hover:shadow-[0_0_15px_rgba(255,0,85,0.3)]
-              focus:outline-none focus:ring-2 focus:ring-pink-500/50
+              
             "
           >
             RESTORE DEFAULTS
@@ -412,11 +403,12 @@ function CollapsibleSection({ title, isExpanded, onToggle, children }: Collapsib
       <button
         type="button"
         onClick={onToggle}
+        aria-expanded={isExpanded}
         className="
           w-full flex items-center justify-between p-4
           text-left font-semibold text-cyan-100
           hover:bg-cyan-500/5 transition-colors
-          focus:outline-none focus:bg-cyan-500/5
+          focus:bg-cyan-500/5
         "
       >
         <span>{title}</span>
