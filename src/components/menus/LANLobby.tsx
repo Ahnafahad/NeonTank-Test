@@ -7,14 +7,18 @@ import { checkNetwork, describeCheck } from '../../lib/socket/netcheck';
 import { useMenuNav } from '../../hooks/useMenuNav';
 import { toast } from '../Toasts';
 import QRCode from 'qrcode';
+import { useServerConfig } from '../../hooks/useServerConfig';
+import { useSettingsStore } from '../../store/useSettingsStore';
+import { listRooms, heartbeatRoom, deleteRoom, quickMatch, sendConnectionLog, type PublicRoom } from '../../lib/api';
 
 interface LANLobbyProps {
   onBack: () => void;
   onGameStart: (isHost: boolean, serverId?: any, clientId?: any) => void;
   initialCode?: string; // from an invite link (/?join=CODE)
+  quick?: boolean; // Quick Match: find a public room or host one and wait
 }
 
-type LobbyMode = 'select' | 'host' | 'join';
+type LobbyMode = 'select' | 'host' | 'join' | 'rooms' | 'quick';
 
 const CARD = 'flex flex-col items-center p-6 sm:p-10 [@media(max-height:520px)]:p-4 bg-gradient-to-br from-gray-900 to-gray-800 border-2 border-gray-700 rounded-xl w-full max-w-md';
 const BACK_BTN = 'mt-6 [@media(max-height:520px)]:mt-3 px-8 py-3 text-lg font-bold border-2 border-gray-600 text-gray-400 rounded-full hover:border-white hover:text-white transition-all uppercase';
@@ -22,9 +26,11 @@ const BACK_BTN = 'mt-6 [@media(max-height:520px)]:mt-3 px-8 py-3 text-lg font-bo
 interface ConnectionLogPanelProps {
   expanded: boolean;
   onToggle: () => void;
+  canSend?: boolean; // backend configured: offer an opt-in "Send connection log"
 }
 
-const ConnectionLogPanel: React.FC<ConnectionLogPanelProps> = ({ expanded, onToggle }) => {
+const ConnectionLogPanel: React.FC<ConnectionLogPanelProps> = ({ expanded, onToggle, canSend }) => {
+  const [sent, setSent] = useState<'idle' | 'sending' | 'ok' | 'fail'>('idle');
   const logText = useSyncExternalStore(subscribeNetlog, getNetlog, () => '');
   const [logCopied, setLogCopied] = useState(false);
   const logCopiedTimerRef = useRef<number | null>(null);
@@ -74,6 +80,16 @@ const ConnectionLogPanel: React.FC<ConnectionLogPanelProps> = ({ expanded, onTog
             >
               {logCopied ? 'Copied!' : 'Copy log'}
             </button>
+            {canSend && (
+              <button
+                type="button"
+                disabled={sent === 'sending' || sent === 'ok'}
+                onClick={async () => { setSent('sending'); setSent((await sendConnectionLog()) ? 'ok' : 'fail'); }}
+                className="px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider border border-cyan-500 text-cyan-300 rounded hover:bg-cyan-500 hover:text-black transition-colors disabled:opacity-60"
+              >
+                {sent === 'ok' ? 'Sent, thanks!' : sent === 'fail' ? 'Failed, retry?' : sent === 'sending' ? 'Sending...' : 'Send log'}
+              </button>
+            )}
           </div>
           <pre
             ref={preRef}
@@ -150,14 +166,18 @@ const InviteShare: React.FC<{ link: string }> = ({ link }) => {
   );
 };
 
-export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initialCode }) => {
+export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initialCode, quick }) => {
+  const cfg = useServerConfig();
   const validInitial = initialCode && ROOM_CODE_RE.test(initialCode) ? initialCode : '';
-  const [mode, setMode] = useState<LobbyMode>(validInitial ? 'join' : 'select');
+  const [mode, setMode] = useState<LobbyMode>(validInitial ? 'join' : quick ? 'quick' : 'select');
   const [inputCode, setInputCode] = useState(validInitial);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [logOpen, setLogOpen] = useState(false);
   const [nick, setNick] = useState('');
   useEffect(() => setNick(getNickname()), []);
+  const [isPublic, setIsPublic] = useState(false);
+  const [rooms, setRooms] = useState<PublicRoom[] | null>(null);
+  const [qBusy, setQBusy] = useState(quick === true); // Quick Match is still claiming / joining (not hosting yet)
   const [codeFocused, setCodeFocused] = useState(false);
   const [check, setCheck] = useState<{ text: string; ok: boolean } | 'running' | null>(null);
   const { state, startHosting, joinGame, disconnect, getServer, getClient, readyUp, releaseConnection } = useLANMultiplayer();
@@ -180,6 +200,80 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Public rooms: while a public (or Quick Match) host waits, heartbeat every 10 s; leaving, a guest arriving or closing the tab removes it
+  const wantPublic = cfg.turso && (isPublic || mode === 'quick');
+  useEffect(() => {
+    if (!wantPublic || state.role !== 'host' || state.status !== 'connected' || !state.roomCode || state.guestId) return;
+    const code = state.roomCode;
+    const map = String(useSettingsStore.getState().mapVariant ?? '').replace(/[^\w -]/g, '').slice(0, 24);
+    let n = 0;
+    const beat = () => void heartbeatRoom(code, map, n++ % 3 === 2); // every 3rd beat also corrects a seat claimed by someone who never arrived
+    beat();
+    const id = window.setInterval(beat, 10_000);
+    const bye = () => void deleteRoom(code);
+    window.addEventListener('pagehide', bye);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('pagehide', bye);
+      bye();
+    };
+  }, [wantPublic, state.role, state.status, state.roomCode, state.guestId]);
+
+  // Public Rooms list: polled every 3 s, only while that screen is open and the tab is visible
+  useEffect(() => {
+    if (mode !== 'rooms') return;
+    let live = true;
+    const load = async () => {
+      if (document.visibilityState === 'hidden') return;
+      const r = await listRooms();
+      if (live) setRooms(r);
+    };
+    void load();
+    const id = window.setInterval(load, 3000);
+    return () => { live = false; clearInterval(id); };
+  }, [mode]);
+
+  // Quick Match: claim a seat in an open room and join it; if there is none (or it turns out dead twice), host a public room and wait
+  const quickRun = useRef(0);
+  const runQuick = async (fails = 0, claimed: string | null = null) => {
+    const run = ++quickRun.current;
+    setQBusy(true);
+    resetLocal();
+    const code = claimed ?? (fails < 2 ? await quickMatch() : null);
+    if (quickRun.current !== run) return;
+    if (code) {
+      try {
+        await joinGame(code);
+        if (quickRun.current === run) setQBusy(false);
+      } catch {
+        if (quickRun.current === run) void runQuick(fails + 1);
+      }
+      return;
+    }
+    try {
+      await startHosting();
+    } catch { /* surfaced through state.status === 'error' */ }
+    if (quickRun.current === run) setQBusy(false);
+  };
+  useEffect(() => {
+    if (!quick || validInitial) return;
+    const t = window.setTimeout(() => void runQuick(), 0); // deferred so StrictMode's double mount starts it once
+    return () => { clearTimeout(t); quickRun.current++; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // While waiting as host, keep looking: an OLDER open room wins (two waiting hosts never claim each other)
+  useEffect(() => {
+    if (mode !== 'quick' || qBusy || state.role !== 'host' || state.status !== 'connected' || state.guestId || !state.roomCode) return;
+    const own = state.roomCode;
+    let live = true;
+    const id = window.setInterval(async () => {
+      const code = await quickMatch(own);
+      if (live && code) { live = false; clearInterval(id); void runQuick(0, code); }
+    }, 3000);
+    return () => { live = false; clearInterval(id); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, qBusy, state.role, state.status, state.guestId, state.roomCode]);
 
   // Guest tells the host it is ready; the host answers with seed + settings
   useEffect(() => {
@@ -244,9 +338,10 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   };
 
   const handleBack = () => {
+    quickRun.current++;
     disconnect();
     resetLocal();
-    if (mode === 'select') {
+    if (mode === 'select' || mode === 'quick') {
       onBack();
     } else {
       setMode('select');
@@ -313,6 +408,16 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
           </button>
         </div>
 
+        {cfg.turso && (
+          <button
+            onClick={() => setMode('rooms')}
+            data-testid="public-rooms-btn"
+            className="mb-6 px-8 py-3 text-lg font-bold border-2 border-[#00ffff] text-white rounded-full hover:bg-[#00ffff] hover:text-black transition-all uppercase tracking-wider shadow-[0_0_14px_rgba(0,255,255,0.35)]"
+          >
+            Public Rooms
+          </button>
+        )}
+
         <div className="mb-8 flex flex-col items-center gap-2" role="status">
           <button
             onClick={runCheck}
@@ -330,7 +435,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
           BACK TO MENU
         </button>
 
-        <ConnectionLogPanel expanded={logOpen} onToggle={() => setLogOpen((v) => !v)} />
+        <ConnectionLogPanel expanded={logOpen} onToggle={() => setLogOpen((v) => !v)} canSend={cfg.turso} />
       </div>
     );
   }
@@ -368,6 +473,12 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
               </div>
               {state.guestId && state.latency > 0 && <div className="text-green-500 text-sm mt-2">Ping: {state.latency}ms</div>}
               {state.error && <div role="alert" className="mt-3 text-red-300 text-sm text-center">{state.error}</div>}
+              {cfg.turso && !state.guestId && (
+                <label className="mt-3 flex items-center gap-2 text-sm text-gray-300 cursor-pointer">
+                  <input type="checkbox" data-testid="public-room" checked={isPublic} onChange={(e) => setIsPublic(e.target.checked)} className="w-4 h-4 accent-cyan-400" />
+                  Public room (listed for anyone)
+                </label>
+              )}
             </div>
           </div>
         )}
@@ -397,7 +508,73 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
 
         <button onClick={handleBack} className={BACK_BTN}>BACK</button>
 
-        <ConnectionLogPanel expanded={logOpen} onToggle={() => setLogOpen((v) => !v)} />
+        <ConnectionLogPanel expanded={logOpen} onToggle={() => setLogOpen((v) => !v)} canSend={cfg.turso} />
+      </div>
+    );
+  }
+
+  // Public rooms list
+  if (mode === 'rooms') {
+    return (
+      <div ref={root} className="min-h-dvh bg-[#050505] flex flex-col items-center justify-center p-4 py-8">
+        <h1 className="text-3xl md:text-4xl font-bold text-white uppercase tracking-wider mb-6">PUBLIC ROOMS</h1>
+        <div className={CARD} data-testid="rooms-list">
+          {rooms === null && <div className="text-gray-400">Loading rooms...</div>}
+          {rooms?.length === 0 && <div className="text-gray-400 text-center">No open rooms right now. Host one, or try Quick Match.</div>}
+          <ul className="w-full flex flex-col gap-2">
+            {rooms?.map((r) => (
+              <li key={r.code} className="flex items-center justify-between gap-3 p-3 bg-black/50 border border-gray-700 rounded-lg">
+                <div className="min-w-0">
+                  <div className="text-white font-bold truncate">{r.host_name || 'Player'}</div>
+                  <div className="text-xs text-gray-400">{r.mode} · {r.players}/{r.max_players}{r.map ? ` · ${r.map}` : ''}</div>
+                </div>
+                <button
+                  onClick={() => { resetLocal(); setInputCode(r.code); setMode('join'); connectAsGuest(r.code); }}
+                  className="px-5 py-2 text-sm font-bold border-2 border-green-500 text-white rounded-full hover:bg-green-500 hover:text-black transition-all uppercase"
+                >
+                  Join
+                </button>
+              </li>
+            ))}
+          </ul>
+          <div className="mt-4 text-[11px] text-gray-500">Updates every few seconds. Your ping shows once you connect.</div>
+        </div>
+        <button onClick={() => setMode('select')} className={BACK_BTN}>BACK</button>
+      </div>
+    );
+  }
+
+  // Quick Match
+  if (mode === 'quick') {
+    const waiting = !qBusy && state.role === 'host' && state.status === 'connected' && countdown === null;
+    return (
+      <div ref={root} className="min-h-dvh bg-[#050505] flex flex-col items-center justify-center p-4 py-8">
+        <h1 className="text-3xl md:text-4xl font-bold text-white uppercase tracking-wider mb-8">QUICK MATCH</h1>
+        {(qBusy || waiting || state.status === 'connecting' || (state.status === 'connected' && countdown === null)) && !failed && (
+          <div className={CARD} data-testid="quick-status">
+            <div className="w-12 h-12 border-4 border-gray-700 border-t-[#00ffff] rounded-full animate-spin mb-6"></div>
+            <div className="text-gray-300 text-lg text-center">
+              {waiting ? 'Looking for an opponent…' : state.role === 'guest' && state.status === 'connected' ? 'Opponent found, getting ready…' : 'Finding a match…'}
+            </div>
+            {waiting && state.guestId && <div className="text-green-500 text-sm mt-2">Opponent connected</div>}
+          </div>
+        )}
+        {countdown !== null && (
+          <div className="flex flex-col items-center p-12 bg-gradient-to-br from-gray-900 to-gray-800 border-2 border-green-700 rounded-xl w-full max-w-md">
+            <div className="text-green-500 text-xl mb-2">Opponent found</div>
+            <div className="text-gray-400 text-xl mt-4 mb-4">Game starting in</div>
+            <div className="text-9xl font-black text-green-500 animate-pulse" style={{ textShadow: '0 0 40px rgba(74, 222, 128, 0.6)' }}>{countdown}</div>
+            {state.latency > 0 && <div className="text-green-500 text-sm mt-4">Ping: {state.latency}ms</div>}
+          </div>
+        )}
+        {failed && !qBusy && (
+          <div className="flex flex-col items-center p-12 bg-gradient-to-br from-red-950 to-red-900 border-2 border-red-500 rounded-xl w-full max-w-md">
+            <div role="alert" className="text-red-300 text-lg text-center mb-6">{failedMessage}</div>
+            <button onClick={() => void runQuick()} className="px-6 py-3 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg transition-all uppercase">RETRY</button>
+          </div>
+        )}
+        <button onClick={handleBack} className={BACK_BTN}>CANCEL</button>
+        <ConnectionLogPanel expanded={logOpen} onToggle={() => setLogOpen((v) => !v)} canSend={cfg.turso} />
       </div>
     );
   }
@@ -493,7 +670,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
 
       <button onClick={handleBack} className={BACK_BTN}>BACK</button>
 
-      <ConnectionLogPanel expanded={logOpen} onToggle={() => setLogOpen((v) => !v)} />
+      <ConnectionLogPanel expanded={logOpen} onToggle={() => setLogOpen((v) => !v)} canSend={cfg.turso} />
     </div>
   );
 };

@@ -1,12 +1,14 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Toggle, Slider, Select } from '@/components/ui';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import { useMenuNav } from '@/hooks/useMenuNav';
 import { INTRO_KEY, setFlag } from '@/lib/flags';
 import { toast } from '@/components/Toasts';
+import { useServerConfig } from '@/hooks/useServerConfig';
+import { fetchMe, type MyStats } from '@/lib/api';
 
 interface OptionsMenuProps {
   onBack: () => void;
@@ -31,6 +33,11 @@ export function OptionsMenu({ onBack, isMobile = false, twinStick = false, onTwi
   const [expandedSections, setExpandedSections] = useState<Set<SectionKey>>(new Set());
 
   const settings = useSettingsStore();
+  const cfg = useServerConfig();
+  const [me, setMe] = useState<MyStats | null>(null);
+  useEffect(() => {
+    if (cfg.turso) fetchMe().then(setMe);
+  }, [cfg.turso]);
 
   const toggleSection = (section: SectionKey) => {
     setExpandedSections((prev) => {
@@ -107,6 +114,31 @@ export function OptionsMenu({ onBack, isMobile = false, twinStick = false, onTwi
               <Toggle label="Twin-stick aiming (second stick aims)" value={twinStick} onChange={onTwinStick} />
             )}
           </section>
+
+          {/* Private to you: only you can read these (not a ranking, nobody else sees them) */}
+          {cfg.turso && me && (
+            <section aria-label="Your stats" data-testid="my-stats" className="bg-gray-900/60 border border-cyan-500/30 rounded-xl p-4 text-sm text-gray-300">
+              <div className="font-bold text-cyan-300 mb-1">Your stats (only you can see these)</div>
+              <div>{me.games} games · {me.wins} wins · {me.kills} rounds won</div>
+              {cfg.auth && (
+                <div className="mt-2">
+                  {me.signedIn ? (
+                    <button
+                      type="button"
+                      onClick={() => fetch('/api/auth/signout', { method: 'POST' }).then(() => fetchMe().then(setMe))}
+                      className="text-cyan-300 underline underline-offset-4 hover:text-white"
+                    >
+                      Sign out of Google
+                    </button>
+                  ) : (
+                    <a href="/api/auth/google" className="text-cyan-300 underline underline-offset-4 hover:text-white">
+                      Sign in with Google to keep your nickname and stats on every device
+                    </a>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
 
           <button
             type="button"

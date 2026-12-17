@@ -23,6 +23,7 @@ import { HomeMenu } from '@/components/menus/HomeMenu';
 import { LearnIntro } from '@/components/LearnIntro';
 import { ControlsHint } from '@/components/ControlsHint';
 import { useServerConfig } from '@/hooks/useServerConfig';
+import { fetchMe, syncNickname, reportGame, installErrorReporting } from '@/lib/api';
 import { useMenuNav } from '@/hooks/useMenuNav';
 import { INTRO_KEY, getFlag, setFlag } from '@/lib/flags';
 import {
@@ -94,6 +95,7 @@ function GameContent() {
   const joinCode = (searchParams.get('join') ?? '').toUpperCase();
   const [showAIDifficultySelect, setShowAIDifficultySelect] = useState(false);
   const [showOnlineLobby, setShowOnlineLobby] = useState(() => ROOM_CODE_RE.test(joinCode)); // invite link opens the lobby
+  const [quick, setQuick] = useState(false);
   const [aiDifficulty, setAIDifficulty] = useState<AIDifficulty>('medium');
   const [isOnlineHost, setIsOnlineHost] = useState(false);
   // Opponent link state during an online match: dropped & redialing, or switched to another tab/app
@@ -128,6 +130,17 @@ function GameContent() {
     setCanFullscreen(!!document.fullscreenEnabled);
   }, []);
 
+  // Optional backend features (only when /api/config says Turso is on): error reports, nickname + stats sync
+  useEffect(() => {
+    if (!config.turso) return;
+    installErrorReporting();
+    fetchMe().then((me) => {
+      if (!me) return;
+      if (me.signedIn && me.nickname) setNick(setNickname(me.nickname)); // signed in: the account's nickname follows you
+      else if (getNickname() && getNickname() !== me.nickname) void syncNickname(getNickname());
+    });
+  }, [config.turso]);
+
   const {
     currentScreen,
     mode,
@@ -158,7 +171,13 @@ function GameContent() {
       const g = gameRef.current;
       if (!g) return;
       if (g.state === 'gameover') {
-        endGame(g.getWinner() ?? (g.getP1Health() <= 0 ? 2 : 1), g.getScores());
+        const winner = g.getWinner() ?? (g.getP1Health() <= 0 ? 2 : 1);
+        const sc = g.getScores();
+        endGame(winner, sc);
+        if (config.turso && mode !== 'local') {
+          const me = mode === 'lan' && !isOnlineHost ? 2 : 1; // the guest's own tank is P2
+          void reportGame(winner === me, me === 1 ? sc.p1 : sc.p2); // kills = rounds you won
+        }
         return;
       }
       const h = g.getHud();
@@ -173,7 +192,7 @@ function GameContent() {
       );
     }, 100);
     return () => clearInterval(id);
-  }, [currentScreen, matchNonce, endGame, mode, isOnlineHost]);
+  }, [currentScreen, matchNonce, endGame, mode, isOnlineHost, config.turso]);
 
   // Initialize game when entering playing state
   useEffect(() => {
@@ -327,6 +346,7 @@ function GameContent() {
     setPeerWantsRematch(false);
     resetPause();
     setShowOnlineLobby(false);
+    setQuick(false);
     if (message) toast(message, 'error');
     goToMainMenu();
   }, [goToMainMenu]);
@@ -426,6 +446,7 @@ function GameContent() {
 
   const handleCancelLobby = () => {
     setShowOnlineLobby(false);
+    setQuick(false);
   };
 
   const handleOnlineGameStart = (isHost: boolean, server: LocalMultiplayerServer | null, client: LocalMultiplayerClient | null) => {
@@ -455,13 +476,15 @@ function GameContent() {
     resetPause();
     setIsOnlineHost(isHost);
     setShowOnlineLobby(false);
+    setQuick(false);
     setMode('lan');
     startGame();
   };
 
-  // Phase 4: Quick Match (Turso-backed matchmaking) plugs in here. Only reachable when /api/config says turso is on.
+  // Quick Match only shows when /api/config says turso is on; the lobby does the matchmaking.
   const handleQuickMatch = () => {
-    toast('Quick Match is coming soon. Try Play a Friend for now.');
+    setQuick(true);
+    setShowOnlineLobby(true);
   };
 
   const handleStartAIGame = (difficulty: AIDifficulty) => {
@@ -494,6 +517,7 @@ function GameContent() {
           onBack={handleCancelLobby}
           onGameStart={handleOnlineGameStart}
           initialCode={joinCode}
+          quick={quick}
         />
       );
     }
@@ -508,7 +532,7 @@ function GameContent() {
         quickMatch={config.turso}
         nick={nick}
         onNick={setNick}
-        onNickCommit={() => setNick(setNickname(nick))}
+        onNickCommit={() => { const n = setNickname(nick); setNick(n); if (config.turso) void syncNickname(n); }}
         onQuickMatch={handleQuickMatch}
         onFriend={() => handleStartGame('lan')}
         onAI={() => handleStartGame('ai')}
