@@ -435,7 +435,7 @@ export class Tank {
     if (this.speedTimer > 0) {
       ctx.beginPath();
       ctx.arc(0, 0, 25, 0, Math.PI * 2);
-      ctx.strokeStyle = '#00ffff';
+      ctx.strokeStyle = '#b6ff00';
       ctx.lineWidth = 2;
       ctx.stroke();
     }

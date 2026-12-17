@@ -93,8 +93,8 @@ export default function MobileControls({
   // Don't render controls on desktop
   if (!isMobile) return <>{children}</>;
 
-  const p1Color = '#ff0055';
-  const p2Color = '#00ffff';
+  const p1Color = '#00ffff';
+  const p2Color = '#ff8800';
   const isSinglePlayer = singlePlayer ?? isOnlineMode;
 
   // Single-player modes (AI / Online): one joystick on the left, one FIRE button on the right
@@ -225,7 +225,7 @@ export default function MobileControls({
           style={{
             height: '132px',
             background: 'linear-gradient(to bottom, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
-            borderBottom: '1px solid rgba(255,0,85,0.3)',
+            borderBottom: '1px solid rgba(0,255,255,0.3)',
           }}
         >
           <Joystick
@@ -253,7 +253,7 @@ export default function MobileControls({
           style={{
             height: '132px',
             background: 'linear-gradient(to top, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
-            borderTop: '1px solid rgba(0,255,255,0.3)',
+            borderTop: '1px solid rgba(255,136,0,0.3)',
           }}
         >
           <ShootButton

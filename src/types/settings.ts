@@ -41,6 +41,7 @@ export interface MapGameplaySettings {
   timeLimitSeconds: number;
   scoreLimitEnabled: boolean;
   scoreLimitValue: number;
+  bestOf: number;
   powerUps: boolean;
   destructibleCrates: boolean;
   hazards: boolean;
@@ -101,6 +102,7 @@ export interface GameSettings {
   timeLimitSeconds: number;       // 30-300s
   scoreLimitEnabled: boolean;     // First to X wins
   scoreLimitValue: number;        // 1-10 rounds
+  bestOf: number;                 // series length: 1, 3 or 5 rounds
 
   // EXTRA FEATURES
   minimap: boolean;               // Top-down mini view
@@ -181,6 +183,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   timeLimitSeconds: 120,
   scoreLimitEnabled: true,
   scoreLimitValue: 5,
+  bestOf: 1,
 
   // Extra features
   minimap: false,

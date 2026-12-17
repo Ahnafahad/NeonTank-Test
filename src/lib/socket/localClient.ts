@@ -1,5 +1,6 @@
 import Peer, { DataConnection } from 'peerjs';
 import { readLagConfig, withLag } from '@/engine/multiplayer/lagSim';
+import { getNickname } from '@/lib/identity';
 import { parseMatchConfig, type MatchConfig } from '@/engine/multiplayer/matchConfig';
 import { PROTOCOL_VERSION } from '@/engine/multiplayer/netcodec';
 import {
@@ -260,7 +261,7 @@ export class LocalMultiplayerClient {
       }
       case 'start': {
         if (msg.ver !== PROTOCOL_VERSION) return this.fatal(RELOAD_MSG);
-        const cfg = parseMatchConfig(msg.seed, msg.settings);
+        const cfg = parseMatchConfig(msg.seed, msg.settings, msg);
         if (!cfg) return void netlog('guest.start.invalid');
         this.matchConfig = cfg;
         this.inMatch = true;
@@ -283,7 +284,7 @@ export class LocalMultiplayerClient {
         break;
       case 'gameover':
         if ((msg.winner !== 1 && msg.winner !== 2) || !Number.isFinite(msg.scores?.p1) || !Number.isFinite(msg.scores?.p2)) return;
-        this.inMatch = false;
+        if (msg.over) this.inMatch = false;
         this.onCtrlMsg?.(msg);
         break;
       default:
@@ -304,7 +305,7 @@ export class LocalMultiplayerClient {
   }
 
   sendReady(): void {
-    this.sendCtrl({ t: 'ready', ver: PROTOCOL_VERSION });
+    this.sendCtrl({ t: 'ready', ver: PROTOCOL_VERSION, nick: getNickname() });
   }
 
   getRtt(): number {

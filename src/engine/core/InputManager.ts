@@ -36,6 +36,46 @@ export class InputManager {
     player2: false,
   };
 
+  // Gamepad (standard mapping): pad 0 drives the WASD player, pad 1 the arrows player
+  public onPadStart?: () => void; // Start pressed (edge)
+  private padStartPrev = false;
+  private static readonly PAD_KEYS = [
+    { up: 'KeyW', down: 'KeyS', left: 'KeyA', right: 'KeyD', shoot: 'Space', dash: 'ShiftLeft', mine: 'KeyE' },
+    { up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', shoot: 'Enter', dash: 'ShiftRight', mine: 'Slash' },
+  ] as const;
+
+  /** Poll connected pads into virtual key states (and the aim stick when twin-stick is on). Cheap; safe to call often. */
+  pollPads(into?: { [key: string]: boolean }): void {
+    const pads = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : [];
+    const dz = Constants.INPUT_DEADZONE;
+    let start = false;
+    for (let i = 0; i < 2; i++) {
+      const gp = pads[i];
+      if (!gp || !gp.connected) continue;
+      const b = (n: number) => !!gp.buttons[n]?.pressed;
+      start = start || b(9);
+      if (!into) continue;
+      const k = InputManager.PAD_KEYS[i];
+      const x = gp.axes[0] ?? 0;
+      const y = gp.axes[1] ?? 0;
+      const stick = Math.hypot(x, y) > dz;
+      if ((stick && y < -dz) || b(12)) into[k.up] = true;
+      if ((stick && y > dz) || b(13)) into[k.down] = true;
+      if ((stick && x < -dz) || b(14)) into[k.left] = true;
+      if ((stick && x > dz) || b(15)) into[k.right] = true;
+      if (b(0) || b(7)) into[k.shoot] = true;
+      if (b(1) || b(4)) into[k.dash] = true;
+      if (b(2) || b(5)) into[k.mine] = true;
+      if (this.twinStick) {
+        const rx = gp.axes[2] ?? 0;
+        const ry = gp.axes[3] ?? 0;
+        this.setAimStick((i + 1) as 1 | 2, Math.hypot(rx, ry) > dz ? new Vector(rx, ry) : null);
+      }
+    }
+    if (start && !this.padStartPrev) this.onPadStart?.();
+    this.padStartPrev = start;
+  }
+
   private onKeyDown = (e: KeyboardEvent): void => {
     this.keyboardState.set(e.code, true);
 
@@ -87,6 +127,7 @@ export class InputManager {
     if (this.shootButtonState.player1) {
       state['Space'] = true;
     }
+    this.pollPads(state);
     if (this.extraButtons.dash[1]) state['ShiftLeft'] = true;
     if (this.extraButtons.mine[1]) state['KeyE'] = true;
     if (this.extraButtons.dash[2]) state['ShiftRight'] = true;

@@ -12,7 +12,7 @@ export interface NetTank {
 }
 // type: 0 NORMAL, 1 CHARGE, 2 SHOTGUN, 3 LASER
 export interface NetBullet { id: number; x: number; y: number; vx: number; vy: number; owner: number; type: number }
-export interface NetPowerUp { id: number; type: number; x: number; y: number; tele: boolean } // tele: spawn telegraph, not collectable yet
+export interface NetPowerUp { id: number; type: number; x: number; y: number; tele: boolean; blink: boolean } // tele: spawn telegraph, not collectable yet; blink: about to despawn
 export interface NetMine { id: number; x: number; y: number; owner: number; armed: boolean }
 export interface NetCrate { index: number; hp: number }
 export interface NetSnapshot {
@@ -24,7 +24,7 @@ export const MSG_SNAPSHOT = 1;
 export const MSG_INPUT = 2;
 // Bump on ANY wire-format or gameplay-protocol change. Byte 1 of every binary message, and
 // `ver` in ctrl ready/start, so an old tab against a new deploy gets "Reload to update".
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 // Hard caps keep the worst-case snapshot well inside the scratch buffer (~11 KB) and bound decode loops.
 export const MAX_BULLETS = 256;
@@ -90,7 +90,7 @@ export function encodeSnapshot(s: NetSnapshot): ArrayBuffer {
   w.setUint8(o, powerups.length); o += 1;
   for (const p of powerups) {
     w.setUint16(o, p.id & 0xffff, LE); o += 2;
-    w.setUint8(o, (p.type & 0x7f) | (p.tele ? 0x80 : 0)); o += 1;
+    w.setUint8(o, (p.type & 0x3f) | (p.blink ? 0x40 : 0) | (p.tele ? 0x80 : 0)); o += 1;
     w.setFloat32(o, p.x, LE); o += 4;
     w.setFloat32(o, p.y, LE); o += 4;
   }
@@ -162,7 +162,7 @@ export function decodeSnapshot(buf: ArrayBuffer): NetSnapshot {
     const x = r.getFloat32(o, LE); o += 4;
     const y = r.getFloat32(o, LE); o += 4;
     if (!finite(x, y)) throw new Error('bad powerup');
-    powerups[i] = { id, type: tb & 0x7f, x, y, tele: !!(tb & 0x80) };
+    powerups[i] = { id, type: tb & 0x3f, x, y, tele: !!(tb & 0x80), blink: !!(tb & 0x40) };
   }
   const nm = r.getUint8(o); o += 1;
   if (nm > MAX_MINES) throw new Error('too many mines');

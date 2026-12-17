@@ -19,7 +19,7 @@ const K_SPARK = 0, K_DEBRIS = 1, K_DUST = 2, K_GLOW = 3;
 const CRIT_DAMAGE = 22; // a charged shot (min 22) or a mine; plain bullets do 6..20
 const POWER_INFO: Record<PowerUpType, { color: string; name: string }> = {
   HEALTH: { color: '#00ff66', name: 'HEALTH' },
-  SPEED: { color: '#00ffff', name: 'SPEED!' },
+  SPEED: { color: '#b6ff00', name: 'SPEED!' },
   SHOTGUN: { color: '#ffaa00', name: 'SHOTGUN!' },
   LASER: { color: '#ff00ff', name: 'LASER!' },
   SHIELD: { color: '#3399ff', name: 'SHIELD!' },
@@ -431,7 +431,7 @@ export class Fx {
       const frac = t.isCharging && !t.dead ? Math.min(1, t.chargeLevel / t.chargeThreshold) : 0;
       sfx.chargeLevel(i as 0 | 1, frac, this.viewer < 0 || this.viewer === i);
       if (!t.dead && t.speedTimer > 0 && Math.random() < 0.5) {
-        this.emit(K_SPARK, t.pos.x - Math.cos(t.angle) * 14 + (Math.random() - 0.5) * 10, t.pos.y - Math.sin(t.angle) * 14 + (Math.random() - 0.5) * 10, -Math.cos(t.angle) * 2, -Math.sin(t.angle) * 2, 0.3, 1.4, '#00ffff');
+        this.emit(K_SPARK, t.pos.x - Math.cos(t.angle) * 14 + (Math.random() - 0.5) * 10, t.pos.y - Math.sin(t.angle) * 14 + (Math.random() - 0.5) * 10, -Math.cos(t.angle) * 2, -Math.sin(t.angle) * 2, 0.3, 1.4, '#b6ff00');
       }
       if (!t.dead && t.weaponTimer > 0 && Math.random() < 0.15) {
         const a = Math.random() * 6.28;

@@ -92,6 +92,10 @@ export interface GameSettings {
   timeLimitSeconds: number;
   scoreLimitEnabled: boolean;
   scoreLimitValue: number;
+  bestOf: number; // series length: first to ceil(bestOf / 2) round wins
+  swapSides?: boolean; // rematch: P1 and P2 trade spawn sides
+  nickP1?: string;
+  nickP2?: string;
 
   // UI features
   minimap: boolean;
@@ -172,6 +176,7 @@ export class Game {
   private seed = 0;
   private nextNetId = 1;
   private lastWinner: 1 | 2 | null = null;
+  private seriesOver = false; // the round that just ended decided the series
 
   // P2P host: guest input queue (one consumed per tick)
   private guestQueue: { seq: number; input: NetInput }[] = [];
@@ -264,6 +269,7 @@ export class Game {
       timeLimitSeconds: 120,
       scoreLimitEnabled: false,
       scoreLimitValue: 5,
+      bestOf: 1,
       minimap: false,
       killcam: false,
       musicEnabled: false,
@@ -400,7 +406,7 @@ export class Game {
     this.lasers = this.settings.hazards ? map.lasers : [];
     this.pads = map.pads;
     const sp = chooseSpawns(map, mulberry32((this.seed ^ 0x9e3779b9) >>> 0));
-    this.spawns = { p1: sp.p1, p2: sp.p2 };
+    this.spawns = this.settings.swapSides ? { p1: sp.p2, p2: sp.p1 } : { p1: sp.p1, p2: sp.p2 };
   }
 
   private spawnPowerUp(): void {
@@ -449,9 +455,13 @@ export class Game {
     } else {
       net.setCallbacks({
         onSnapshot: (s) => this.onSnapshot(s),
-        onGameOver: (winner, scores) => {
+        onRound: (t0) => {
+          if (this.finishing && !this.seriesOver) this.resetRound(t0);
+        },
+        onGameOver: (winner, scores, over) => {
           this.scores = { p1: scores.p1, p2: scores.p2 };
           this.lastWinner = winner;
+          this.seriesOver = over;
           // the host's last snapshot may never arrive: make sure the loser is shown dying
           (winner === 1 ? this.p2 : this.p1).dead = true;
           this.beginFinish();
@@ -532,7 +542,7 @@ export class Game {
       tanks: [this.toNetTank(this.p1), this.toNetTank(this.p2)],
       bullets,
       powerups: this.powerups.map((p) => ({
-        id: p.netId, type: POWERUP_TYPES.indexOf(p.type), x: p.pos.x, y: p.pos.y, tele: p.spawnTimer > 0,
+        id: p.netId, type: POWERUP_TYPES.indexOf(p.type), x: p.pos.x, y: p.pos.y, tele: p.spawnTimer > 0, blink: p.blinking,
       })),
       mines,
       crates: this.crates.map((c, index) => ({ index, hp: c.active ? c.health : 0 })),
@@ -575,7 +585,7 @@ export class Game {
 
   /** Guest: a snapshot arrived. Reconcile own tank, buffer the rest for interpolation. */
   private onSnapshot(s: NetSnapshot): void {
-    if (this.state !== 'playing') return;
+    if (this.state !== 'playing' || this.finishing) return; // between rounds the host sends nothing; late packets are stale
     const last = this.snapBuf[this.snapBuf.length - 1];
     if (last && ((s.tick - last.s.tick) | 0) <= 0) return; // stale or duplicate (unordered channel)
 
@@ -674,6 +684,7 @@ export class Game {
         pu = new PowerUp(np.x, np.y, POWERUP_TYPES[np.type] ?? 'HEALTH', `net-${np.id}`);
         this.netPowerups.set(np.id, pu);
       }
+      pu.blinking = np.blink;
       pu.spawnTimer = np.tele ? Math.max(1, pu.spawnTimer || BALANCE.telegraphFrames) : 0; // counts down locally
       livePu.add(np.id);
       powerups.push(pu);
@@ -1517,9 +1528,13 @@ export class Game {
       p.update();
     }
 
-    // PowerUp Collection
+    // PowerUp Collection (and despawn: host/local only, the guest sees the removal in the next snapshot)
     for (let i = this.powerups.length - 1; i >= 0; i--) {
       const p = this.powerups[i];
+      if (p.expired) {
+        this.powerups.splice(i, 1);
+        continue;
+      }
 
       // Check P1 collision
       if (p.isCollidingWith(this.p1.pos, 25)) {
@@ -1718,8 +1733,13 @@ export class Game {
     if (!this.fx.tick(currentTime)) this.draw();
 
     if (this.finishing && this.state === 'playing' && (this.beatLeft -= frameMs) <= 0) {
-      this.state = 'gameover';
-      return;
+      if (this.seriesOver) {
+        this.state = 'gameover';
+        return;
+      }
+      // Series goes on: the host (or the local sim) starts the next round; the guest waits for the host's 'round' message
+      if (!this.isGuest()) this.startNextRound();
+      else this.beatLeft = 0;
     }
     if (this.state === 'playing') {
       this.animationFrameId = requestAnimationFrame(this.gameLoop);
@@ -1738,6 +1758,56 @@ export class Game {
     this.lastFrameTime = 0;
     this.accumulator = 0;
     this.animationFrameId = requestAnimationFrame(this.gameLoop);
+  }
+
+  private isGuest(): boolean {
+    return this.mode === 'lan' && !!this.lanNetworkManager && !this.lanNetworkManager.isHost();
+  }
+
+  /** Round wins needed to take the series. */
+  public getWinsNeeded(): number {
+    return Math.ceil(Math.max(1, this.settings.bestOf || 1) / 2);
+  }
+
+  /** Same map and spawns, fresh tanks, power-ups, mines, ring and timer; then the usual countdown. */
+  private resetRound(t0: number): void {
+    this.bullets = [];
+    this.powerups = [];
+    this.mines = [];
+    this.netMines.clear();
+    this.netBullets.clear();
+    this.netPowerups.clear();
+    this.fx.reset();
+    this.createMap(); // same seed: same walls; crates come back whole
+    this.p1 = new Tank(1, this.spawns.p1.x, this.spawns.p1.y, Constants.PLAYER1_COLOR, this.p1.controls);
+    this.p2 = new Tank(2, this.spawns.p2.x, this.spawns.p2.y, Constants.PLAYER2_COLOR, this.p2.controls);
+    if (this.mode === 'ai') this.p2.isAIControlled = true;
+    this.gameRulesSystem.reset(t0);
+    this.suddenDeathActive = false;
+    this.ringRadius = BALANCE.ring.startRadius;
+    this.ringWarn = false;
+    this.lastPowerUpTime = t0;
+    this.guestQueue = [];
+    this.guestLast = { ...Game.IDLE_INPUT };
+    this.guestEmptyTicks = 0;
+    this.pendingInputs = [];
+    this.recentInputs = [];
+    this.snapBuf = [];
+    this.clockOffset = null; // the host clock stood still during the beat
+    this.renderOffset = { x: 0, y: 0 };
+    this.finishing = false;
+    this.seriesOver = false;
+    this.countdown = COUNTDOWN_TICKS;
+    this.accumulator = 0;
+  }
+
+  private startNextRound(): void {
+    this.resetRound(this.simTimeMs);
+    if (this.mode === 'lan') this.lanNetworkManager?.sendRound(this.simTimeMs);
+  }
+
+  public getRound(): number {
+    return this.scores.p1 + this.scores.p2 + 1;
   }
 
   public pause(): void {
@@ -1781,6 +1851,7 @@ export class Game {
     this.mines = [];
     this.netMines.clear();
     this.lastWinner = null;
+    this.seriesOver = false;
     this.guestQueue = [];
     this.guestLast = { ...Game.IDLE_INPUT };
     this.guestRecvSeq = this.guestAckSeq = this.guestEmptyTicks = 0;
@@ -1814,8 +1885,9 @@ export class Game {
     this.lastWinner = winnerId === 1 ? 1 : 2;
 
     // P2P host tells the guest how the match ended
+    this.seriesOver = this.scores.p1 >= this.getWinsNeeded() || this.scores.p2 >= this.getWinsNeeded();
     if (this.mode === 'lan' && this.lanNetworkManager?.isHost()) {
-      this.lanNetworkManager.sendGameOver(this.lastWinner, { p1: this.scores.p1, p2: this.scores.p2 });
+      this.lanNetworkManager.sendGameOver(this.lastWinner, { p1: this.scores.p1, p2: this.scores.p2 }, this.seriesOver);
     }
 
     this.beginFinish();
@@ -1833,7 +1905,25 @@ export class Game {
   public getHud() {
     const pct = (t: Tank) => Math.max(0, Math.min(100, Math.round((t.health / t.maxHealth) * 100)));
     const charge = (t: Tank) => Math.round(Math.min(1, t.chargeLevel / t.chargeThreshold) * 10);
+    // Active effects as [kind, seconds left]; 0 seconds = unknown (guest sees only an "on" flag)
+    const secs = (f: number) => (f >= Game.SENTINEL_TIMER ? 0 : Math.ceil(f / 60));
+    const effects = (t: Tank): [string, number][] => {
+      const out: [string, number][] = [];
+      if (t.weaponTimer > 0 && t.currentWeapon !== 'NORMAL') out.push([t.currentWeapon, secs(t.weaponTimer)]);
+      if (t.speedTimer > 0) out.push(['SPEED', secs(t.speedTimer)]);
+      if (t.shieldTimer > 0) out.push(['SHIELD', secs(t.shieldTimer)]);
+      if (t.bounceTimer > 0) out.push(['BOUNCE', secs(t.bounceTimer)]);
+      if (t.cloakTimer > 0) out.push(['CLOAK', secs(t.cloakTimer)]);
+      if (t.mines > 0) out.push(['MINE', t.mines]);
+      return out;
+    };
+    const ammoOn = this.settings.ammoSystem && !this.settings.unlimitedAmmo;
     return {
+      p1Hp: Math.max(0, Math.round(this.p1.health)), p2Hp: Math.max(0, Math.round(this.p2.health)),
+      p1Max: Math.round(this.p1.maxHealth), p2Max: Math.round(this.p2.maxHealth),
+      ammoOn, p1Ammo: this.p1.ammo, p2Ammo: this.p2.ammo, p1MaxAmmo: this.p1.maxAmmo, p2MaxAmmo: this.p2.maxAmmo,
+      p1Fx: effects(this.p1), p2Fx: effects(this.p2),
+      bestOf: this.settings.bestOf || 1, round: this.getRound(),
       p1Health: pct(this.p1), p2Health: pct(this.p2),
       p1Reloading: this.p1.isReloading, p2Reloading: this.p2.isReloading,
       p1Charge: this.settings.charging ? charge(this.p1) : 0,
@@ -1867,7 +1957,7 @@ export class Game {
     if (this.animationFrameId) {
       cancelAnimationFrame(this.animationFrameId);
     }
-    this.lanNetworkManager?.setCallbacks({ onInputs: undefined, onSnapshot: undefined, onGameOver: undefined });
+    this.lanNetworkManager?.setCallbacks({ onInputs: undefined, onSnapshot: undefined, onGameOver: undefined, onRound: undefined });
     this.fx.reset();
     sfx.stopMusic();
     this.inputManager.destroy();

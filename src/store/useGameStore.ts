@@ -49,7 +49,7 @@ interface GameState {
   startGame: () => void;
   pauseGame: () => void;
   resumeGame: () => void;
-  endGame: (winner: 1 | 2) => void;
+  endGame: (winner: 1 | 2, finalScores?: { p1: number; p2: number }) => void;
   updateStats: (stats: Partial<GameState['currentStats']>) => void;
   resetScores: () => void;
   goToMainMenu: () => void;
@@ -106,11 +106,11 @@ export const useGameStore = create<GameState>((set) => ({
 
   resumeGame: () => set({ isPaused: false }),
 
-  endGame: (winner) => set((state) => ({
+  endGame: (winner, finalScores) => set((state) => ({
     isPlaying: false,
     currentScreen: 'gameover',
     lastWinner: winner,
-    scores: {
+    scores: finalScores ?? {
       p1: state.scores.p1 + (winner === 1 ? 1 : 0),
       p2: state.scores.p2 + (winner === 2 ? 1 : 0),
     },

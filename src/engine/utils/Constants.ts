@@ -62,8 +62,8 @@ export const Constants = {
   PARTICLE_DECAY_MAX: 0.05,
 
   // Colors
-  PLAYER1_COLOR: '#ff0055',
-  PLAYER2_COLOR: '#00ffff',
+  PLAYER1_COLOR: '#00ffff',
+  PLAYER2_COLOR: '#ff8800',
   BACKGROUND_COLOR: '#050505',
   GRID_COLOR: '#1a1a1a',
 } as const;

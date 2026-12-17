@@ -357,19 +357,15 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
                   return seconds > 0 ? `${minutes}:${seconds.toString().padStart(2, '0')}` : `${minutes} min`;
                 }}
               />
-              <Toggle
-                label="Score Limit Enabled"
-                value={settings.scoreLimitEnabled}
-                onChange={(v) => settings.updateSetting('scoreLimitEnabled', v)}
-              />
-              <Slider
-                label="Score Limit"
-                min={1}
-                max={10}
-                value={settings.scoreLimitValue}
-                onChange={(v) => settings.updateSetting('scoreLimitValue', v)}
-                disabled={!settings.scoreLimitEnabled}
-                valueFormatter={(v) => `${v} wins`}
+              <Select
+                label="Match Format"
+                options={[
+                  { value: '1', label: 'Single round' },
+                  { value: '3', label: 'Best of 3' },
+                  { value: '5', label: 'Best of 5' },
+                ]}
+                value={String(settings.bestOf)}
+                onChange={(v) => settings.updateSetting('bestOf', Number(v))}
               />
             </div>
           </CollapsibleSection>

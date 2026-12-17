@@ -1,3 +1,5 @@
+import { sanitizeNick } from '@/lib/identity';
+
 // Settings that change the simulation. The host's values are sent to the guest in the
 // ctrl 'start' message so both sides play the same rules. Visual/audio settings stay local.
 // Anything received from the network goes through sanitizeSettings: allowlist, type check, clamp.
@@ -7,7 +9,7 @@ const RULES: Record<string, Rule> = {
   suddenDeath: 'bool', bulletRicochet: 'bool', recoil: 'bool', friendlyFire: 'bool',
   unlimitedAmmo: 'bool', lowGravity: 'bool', timeLimitEnabled: 'bool', scoreLimitEnabled: 'bool',
   gameSpeed: [0.5, 2], maxBounces: [0, 5], startingHealth: [50, 200], powerupSpawnRate: [1, 20],
-  timeLimitSeconds: [30, 300], scoreLimitValue: [1, 10],
+  timeLimitSeconds: [30, 300], scoreLimitValue: [1, 10], bestOf: [1, 5],
   mapVariant: ['classic', 'maze', 'open', 'fortress', 'random'],
 };
 
@@ -33,6 +35,9 @@ export function sanitizeSettings(raw: unknown): Record<string, unknown> {
 export interface MatchConfig {
   seed: number;
   settings: Record<string, unknown>;
+  swap: boolean; // rematch: host and guest trade spawn sides
+  hostNick: string;
+  guestNick: string;
 }
 
 export function pickGameplay(all: object): Record<string, unknown> {
@@ -40,13 +45,13 @@ export function pickGameplay(all: object): Record<string, unknown> {
 }
 
 /** Validate a match config received over the network; null if the seed is unusable. */
-export function parseMatchConfig(seed: unknown, settings: unknown): MatchConfig | null {
+export function parseMatchConfig(seed: unknown, settings: unknown, extra: { swap?: unknown; hn?: unknown; gn?: unknown } = {}): MatchConfig | null {
   if (typeof seed !== 'number' || !Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) return null;
-  return { seed, settings: sanitizeSettings(settings) };
+  return { seed, settings: sanitizeSettings(settings), swap: extra.swap === true, hostNick: sanitizeNick(extra.hn), guestNick: sanitizeNick(extra.gn) };
 }
 
-export function newMatchConfig(all: object): MatchConfig {
+export function newMatchConfig(all: object, swap = false, hostNick = '', guestNick = ''): MatchConfig {
   const a = new Uint32Array(1);
   crypto.getRandomValues(a);
-  return { seed: a[0], settings: pickGameplay(all) };
+  return { seed: a[0], settings: pickGameplay(all), swap, hostNick, guestNick };
 }

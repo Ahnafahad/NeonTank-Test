@@ -5,13 +5,16 @@ import { useEffect, useRef, useCallback, useState, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { useGameStore } from '@/store/useGameStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
-import { useResponsiveCanvas, useIsMobile } from '@/hooks/useResponsiveCanvas';
+import { useResponsiveCanvas, useIsMobile, useOrientation } from '@/hooks/useResponsiveCanvas';
 import { Game } from '@/engine/core/Game';
 import { Constants } from '@/engine/utils/Constants';
 import { Vector } from '@/engine/utils/Vector';
 import { MobileControls } from '@/components/mobile';
 import { GameHud } from '@/components/GameHud';
 import { ConfettiBurst } from '@/components/ConfettiBurst';
+import { toast } from '@/components/Toasts';
+import { getAnonId, getNickname, setNickname, NICK_MAX } from '@/lib/identity';
+import { Constants as C } from '@/engine/utils/Constants';
 import { useWakeLock } from '@/hooks/useWakeLock';
 import { ROOM_CODE_RE } from '@/lib/socket/roomCode';
 import { LANLobby } from '@/components/menus/LANLobby';
@@ -66,7 +69,7 @@ function GameContent() {
   const [isOnlineHost, setIsOnlineHost] = useState(false);
   // Opponent link state during an online match: dropped & redialing, or switched to another tab/app
   const [peerStatus, setPeerStatus] = useState<'ok' | 'reconnecting' | 'away'>('ok');
-  const pauseFlags = useRef({ reconnecting: false, peerAway: false, selfAway: false });
+  const pauseFlags = useRef({ reconnecting: false, peerAway: false, selfAway: false, user: false, portrait: false });
   // Mobile fire button state; changes rarely, so the page re-renders only when it does
   const [fire, setFire] = useState({ p1Reloading: false, p2Reloading: false, p1Charge: 0, p2Charge: 0, mines: 0, dashReady: true });
   // Twin-stick aiming (touch): a per-device preference, kept in localStorage
@@ -81,7 +84,18 @@ function GameContent() {
   const [rematchWaiting, setRematchWaiting] = useState(false);
   const [peerWantsRematch, setPeerWantsRematch] = useState(false);
   const [matchNonce, setMatchNonce] = useState(0);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [nick, setNick] = useState('');
+  const [paused, setPaused] = useState(false); // the player's own pause (local / AI only)
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const [canFullscreen, setCanFullscreen] = useState(false);
+  const swapRef = useRef(false); // offline rematch: trade spawn sides every other match
+  const leaveFromPause = useRef(false);
+  const orientation = useOrientation();
+  useEffect(() => {
+    setNick(getNickname());
+    getAnonId(); // creates the anonymous device id on first visit
+    setCanFullscreen(!!document.fullscreenEnabled);
+  }, []);
 
   const {
     currentScreen,
@@ -113,7 +127,7 @@ function GameContent() {
       const g = gameRef.current;
       if (!g) return;
       if (g.state === 'gameover') {
-        endGame(g.getWinner() ?? (g.getP1Health() <= 0 ? 2 : 1));
+        endGame(g.getWinner() ?? (g.getP1Health() <= 0 ? 2 : 1), g.getScores());
         return;
       }
       const h = g.getHud();
@@ -171,6 +185,8 @@ function GameContent() {
         musicVolume: settingsStore.musicVolume,
         sfxVolume: settingsStore.sfxVolume,
         colorblindMode: settingsStore.colorblindMode,
+        bestOf: settingsStore.bestOf,
+        swapSides: swapRef.current,
         aiDifficulty: 'medium' as AIDifficulty, // Default, will be overridden for AI mode
       };
 
@@ -191,7 +207,7 @@ function GameContent() {
         gameRef.current = new Game(
           canvasRef.current,
           mode,
-          { ...gameSettings, ...(cfg.settings as Partial<GameSettings>) },
+          { ...gameSettings, ...(cfg.settings as Partial<GameSettings>), swapSides: cfg.swap },
           undefined,
           net,
           cfg.seed
@@ -231,13 +247,30 @@ function GameContent() {
     const f = pauseFlags.current;
     const g = gameRef.current;
     if (!g) return;
-    if (f.reconnecting || f.peerAway || f.selfAway) g.pause();
+    if (f.reconnecting || f.peerAway || f.selfAway || f.user || f.portrait) g.pause();
     else g.resume();
   }, []);
   const resetPause = useCallback(() => {
-    pauseFlags.current = { reconnecting: false, peerAway: false, selfAway: false };
+    pauseFlags.current = { reconnecting: false, peerAway: false, selfAway: false, user: false, portrait: false };
     setPeerStatus('ok');
+    setPaused(false);
+    setConfirmLeave(false);
   }, []);
+  const setUserPause = useCallback((on: boolean) => {
+    pauseFlags.current.user = on;
+    setPaused(on);
+    applyPause();
+  }, [applyPause]);
+  useEffect(() => {
+    if (currentScreen !== 'playing') resetPause();
+  }, [currentScreen, resetPause]);
+
+  // Phones held upright: offline matches wait for landscape (online can't pause, the overlay just asks)
+  const portraitBlock = isMobile && orientation === 'portrait' && currentScreen === 'playing';
+  useEffect(() => {
+    pauseFlags.current.portrait = portraitBlock && mode !== 'lan';
+    applyPause();
+  }, [portraitBlock, mode, applyPause]);
 
   // Online: tell the opponent when this tab is hidden (they pause instead of freezing), keep the screen awake
   useWakeLock(currentScreen === 'playing');
@@ -263,17 +296,15 @@ function GameContent() {
     setPeerWantsRematch(false);
     resetPause();
     setShowOnlineLobby(false);
-    if (message) setNotice(message);
+    if (message) toast(message, 'error');
     goToMainMenu();
   }, [goToMainMenu]);
 
   const handleLeave = () => {
+    resetPause();
     if (mode === 'lan') leaveOnline();
     else goToMainMenu();
   };
-  const leaveRef = useRef(handleLeave);
-  leaveRef.current = handleLeave;
-  const onLeaveStable = useCallback(() => leaveRef.current(), []);
 
   const handleRematch = () => {
     if (mode === 'lan' && netRef.current) {
@@ -281,15 +312,67 @@ function GameContent() {
       netRef.current.requestRematch(useSettingsStore.getState());
       return;
     }
-    if (gameRef.current) {
-      gameRef.current.destroy();
-      gameRef.current = null;
-    }
+    swapRef.current = !swapRef.current; // new sides for the next match
+    restart();
+  };
+
+  // Fresh match with the same mode/settings (pause menu Restart, offline Rematch)
+  const restart = () => {
+    gameRef.current?.destroy();
+    gameRef.current = null;
+    resetPause();
+    setMatchNonce((n) => n + 1);
     startGame();
   };
 
+  // Leave button / Esc online: always confirm. Offline the match waits behind the dialog.
+  const askLeave = () => {
+    leaveFromPause.current = pauseFlags.current.user;
+    if (mode !== 'lan') setUserPause(true);
+    setConfirmLeave(true);
+  };
+  const cancelLeave = () => {
+    setConfirmLeave(false);
+    if (mode !== 'lan' && !leaveFromPause.current) setUserPause(false);
+  };
+  const askLeaveRef = useRef(askLeave);
+  askLeaveRef.current = askLeave;
+  const togglePauseRef = useRef(() => {});
+  togglePauseRef.current = () => setUserPause(!pauseFlags.current.user);
+
+  // Esc / P (pause menu offline, leave dialog online) and the gamepad Start button
+  useEffect(() => {
+    if (currentScreen !== 'playing') return;
+    const press = () => {
+      if (confirmLeaveRef.current) return;
+      if (mode === 'lan') askLeaveRef.current();
+      else togglePauseRef.current();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || (e.code !== 'Escape' && !(e.code === 'KeyP' && mode !== 'lan'))) return;
+      e.preventDefault();
+      if (confirmLeaveRef.current) cancelLeaveRef.current();
+      else press();
+    };
+    window.addEventListener('keydown', onKey);
+    const im = gameRef.current?.getInputManager();
+    if (im) im.onPadStart = press;
+    const poll = window.setInterval(() => gameRef.current?.getInputManager().pollPads(), 80); // Start works while paused too
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      clearInterval(poll);
+    };
+  }, [currentScreen, mode, matchNonce]);
+
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement) return void document.exitFullscreen().catch(() => {});
+    document.documentElement.requestFullscreen()
+      .then(() => (screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> }).lock?.('landscape').catch(() => {}))
+      .catch(() => toast('Fullscreen is not available on this device.', 'error'));
+  };
+
   const handleStartGame = (selectedMode: 'local' | 'ai' | 'lan') => {
-    setNotice(null);
+    swapRef.current = false;
     if (selectedMode === 'ai') {
       setShowAIDifficultySelect(true);
       return;
@@ -299,8 +382,14 @@ function GameContent() {
       return;
     }
     setMode(selectedMode);
+    resetPause();
     startGame();
   };
+
+  const confirmLeaveRef = useRef(false);
+  confirmLeaveRef.current = confirmLeave;
+  const cancelLeaveRef = useRef(cancelLeave);
+  cancelLeaveRef.current = cancelLeave;
 
   const handleCancelLobby = () => {
     setShowOnlineLobby(false);
@@ -338,10 +427,19 @@ function GameContent() {
   };
 
   const handleStartAIGame = (difficulty: AIDifficulty) => {
+    swapRef.current = false;
     setAIDifficulty(difficulty);
     setShowAIDifficultySelect(false);
     setMode('ai');
     startGame();
+  };
+
+  const cfg = netRef.current?.getMatchConfig();
+  const names = {
+    p1: mode === 'lan' ? (isOnlineHost ? nick || 'YOU' : cfg?.hostNick || 'OPPONENT') : nick || (mode === 'ai' ? 'YOU' : 'PLAYER 1'),
+    p2: mode === 'ai'
+      ? `CPU (${aiDifficulty === 'expert' ? 'X' : aiDifficulty.charAt(0).toUpperCase()})`
+      : mode === 'lan' ? (isOnlineHost ? cfg?.guestNick || 'OPPONENT' : nick || 'YOU') : 'PLAYER 2',
   };
 
   // Main Menu Screen
@@ -407,7 +505,7 @@ function GameContent() {
 
     return (
       <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4">
-        <h1 className="text-4xl md:text-6xl font-bold mb-12 text-center tracking-widest bg-gradient-to-r from-[#ff0055] to-[#00ffff] bg-clip-text text-transparent drop-shadow-lg animate-pulse">
+        <h1 className="text-4xl md:text-6xl font-bold mb-12 text-center tracking-widest bg-gradient-to-r from-[#00ffff] to-[#ff8800] bg-clip-text text-transparent drop-shadow-lg animate-pulse">
           NEON TANK DUEL
         </h1>
 
@@ -421,7 +519,7 @@ function GameContent() {
 
           <button
             onClick={() => handleStartGame('local')}
-            className="px-8 py-4 text-xl font-bold border-2 border-[#ff0055] text-white rounded-full hover:bg-[#ff0055] hover:shadow-[0_0_30px_#ff0055] transition-all duration-200 uppercase tracking-wider"
+            className="px-8 py-4 text-xl font-bold border-2 border-[#ff8800] text-white rounded-full hover:bg-[#ff8800] hover:shadow-[0_0_30px_#ff8800] transition-all duration-200 uppercase tracking-wider"
           >
             Local 2 Players
           </button>
@@ -447,14 +545,19 @@ function GameContent() {
           <p className="mt-1">Online: WASD + SPACE</p>
         </div>
 
-        {notice && (
-          <button
-            onClick={() => setNotice(null)}
-            className="mt-6 px-4 py-2 text-sm text-red-300 border border-red-500/60 rounded-lg hover:bg-red-500/10 transition-all"
-          >
-            {notice} (dismiss)
-          </button>
-        )}
+        <label className="mt-6 flex items-center gap-2 text-sm text-gray-400">
+          Nickname
+          <input
+            value={nick}
+            maxLength={NICK_MAX}
+            onChange={(e) => setNick(e.target.value)}
+            onBlur={() => setNick(setNickname(nick))}
+            onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+            placeholder="Player"
+            data-testid="nickname"
+            className="w-36 px-3 py-1 bg-black border border-gray-600 rounded-lg text-white text-center focus:border-cyan-400 outline-none"
+          />
+        </label>
       </div>
     );
   }
@@ -467,15 +570,17 @@ function GameContent() {
   // Game Over Screen
   if (currentScreen === 'gameover') {
     const myId = isOnlineHost ? 1 : 2;
+    const { p1: n1, p2: n2 } = names;
     const winnerName = mode === 'lan'
       ? (lastWinner === myId ? 'YOU WIN' : 'YOU LOSE')
-      : lastWinner === 1
-        ? 'YOU WIN'
-        : (mode === 'ai' ? 'CPU WINS' : 'BLUE WINS');
+      : mode === 'ai'
+        ? (lastWinner === 1 ? 'YOU WIN' : 'CPU WINS')
+        : `${(lastWinner === 1 ? n1 : n2).toUpperCase()} WINS`;
+    const bestOf = mode === 'lan' ? Number(cfg?.settings.bestOf ?? 1) : useSettingsStore.getState().bestOf;
 
     const reduce = useSettingsStore.getState().reduceEffects;
     const iWon = mode === 'local' || (mode === 'lan' ? lastWinner === myId : lastWinner === 1);
-    const winColor = lastWinner === 1 ? '#ff0055' : '#00ffff';
+    const winColor = lastWinner === 1 ? C.PLAYER1_COLOR : C.PLAYER2_COLOR;
     return (
       <div
         className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4 relative overflow-hidden"
@@ -489,7 +594,7 @@ function GameContent() {
         <div className="relative z-10 bg-black/80 backdrop-blur-md p-8 rounded-xl border border-gray-700 text-center">
           <h2
             className="text-5xl font-bold mb-4 uppercase"
-            style={{ color: lastWinner === 1 ? '#ff0055' : '#00ffff' }}
+            style={{ color: winColor }}
           >
             {winnerName}!
           </h2>
@@ -500,16 +605,24 @@ function GameContent() {
             </p>
           )}
 
-          <div className="text-3xl font-bold mb-8">
-            <Tally value={scores.p1} won={lastWinner === 1} color="#ff0055" />
-            <span className="text-white mx-4">-</span>
-            <Tally value={scores.p2} won={lastWinner === 2} color="#00ffff" />
+          {bestOf > 1 && <p className="text-gray-400 mb-2 -mt-2">Best of {bestOf}</p>}
+          <div className="flex items-center justify-center gap-4 mb-8">
+            <span className="text-sm font-bold max-w-[8rem] truncate" style={{ color: C.PLAYER1_COLOR }}>{n1}</span>
+            <span className="text-3xl font-bold">
+              <Tally value={scores.p1} won={lastWinner === 1} color={C.PLAYER1_COLOR} />
+              <span className="text-white mx-4">-</span>
+              <Tally value={scores.p2} won={lastWinner === 2} color={C.PLAYER2_COLOR} />
+            </span>
+            <span className="text-sm font-bold max-w-[8rem] truncate" style={{ color: C.PLAYER2_COLOR }}>{n2}</span>
           </div>
 
           {mode === 'lan' && (rematchWaiting || peerWantsRematch) && (
-            <p className="text-gray-400 mb-4">
-              {rematchWaiting ? 'Waiting for opponent...' : 'Opponent wants a rematch'}
+            <p role="status" className="text-gray-300 mb-4 max-w-xs mx-auto">
+              {rematchWaiting ? 'Waiting for opponent — both must accept' : 'Opponent wants a rematch. Press Rematch to accept.'}
             </p>
+          )}
+          {mode === 'lan' && !rematchWaiting && !peerWantsRematch && (
+            <p className="text-gray-500 text-sm mb-4">Rematch swaps sides. Both players must accept.</p>
           )}
 
           <div className="flex gap-4 justify-center flex-wrap">
@@ -552,14 +665,45 @@ function GameContent() {
           </div>
         </div>
       )}
+      {portraitBlock && (
+        <div role="status" className="absolute inset-0 z-[60] flex flex-col items-center justify-center bg-black/90 text-center p-6">
+          <div className="text-5xl mb-4" aria-hidden>&#x21BB;</div>
+          <div className="text-2xl font-bold text-white uppercase tracking-wider">Rotate your phone</div>
+          <div className="text-gray-400 mt-2 text-sm">Neon Tank Duel plays in landscape.{mode !== 'lan' && ' The match is paused.'}</div>
+        </div>
+      )}
+      {paused && !confirmLeave && (
+        <div role="dialog" aria-label="Paused" className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-black/75 text-center p-6">
+          <h2 className="text-4xl font-bold text-white uppercase tracking-widest mb-6">Paused</h2>
+          <div className="flex flex-col gap-3 w-56">
+            <button autoFocus onClick={() => setUserPause(false)} className="px-6 py-3 text-lg font-bold border-2 border-[#00ffff] text-white rounded-full hover:bg-[#00ffff] hover:text-black transition-all uppercase">Resume</button>
+            <button onClick={restart} className="px-6 py-3 text-lg font-bold border-2 border-white text-white rounded-full hover:bg-white hover:text-black transition-all uppercase">Restart</button>
+            <button onClick={askLeave} className="px-6 py-3 text-lg font-bold border-2 border-gray-500 text-gray-300 rounded-full hover:border-white hover:text-white transition-all uppercase">Quit</button>
+          </div>
+          <p className="text-gray-500 text-xs mt-4">Esc / P to resume</p>
+        </div>
+      )}
+      {confirmLeave && (
+        <div role="alertdialog" aria-label="Leave match" className="absolute inset-0 z-[70] flex flex-col items-center justify-center bg-black/80 text-center p-6">
+          <h2 className="text-2xl font-bold text-white uppercase tracking-wider mb-2">Leave the match?</h2>
+          <p className="text-gray-400 text-sm mb-6">{mode === 'lan' ? 'Your opponent will be disconnected.' : 'Your progress in this match will be lost.'}</p>
+          <div className="flex gap-3">
+            <button autoFocus onClick={cancelLeave} className="px-6 py-3 font-bold border-2 border-[#00ffff] text-white rounded-full hover:bg-[#00ffff] hover:text-black transition-all uppercase">Keep playing</button>
+            <button onClick={handleLeave} className="px-6 py-3 font-bold border-2 border-red-500 text-red-300 rounded-full hover:bg-red-500 hover:text-white transition-all uppercase">Leave</button>
+          </div>
+        </div>
+      )}
       <GameHud
         gameRef={gameRef}
         netRef={netRef}
         mode={mode}
-        isOnlineHost={isOnlineHost}
-        aiDifficulty={aiDifficulty}
+        p1Name={names.p1}
+        p2Name={names.p2}
         isMobile={isMobile}
-        onLeave={onLeaveStable}
+        canPause={mode !== 'lan'}
+        onPause={() => togglePauseRef.current()}
+        onLeave={() => askLeaveRef.current()}
+        onFullscreen={isMobile && canFullscreen ? toggleFullscreen : undefined}
       />
 
       {/* Game Canvas + Mobile Controls */}

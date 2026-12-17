@@ -21,7 +21,7 @@ const snap: NetSnapshot = {
     { id: 65535, x: 50.5, y: 60.5, vx: 0, vy: 7, owner: 1, type: 3 },
     { id: 4, x: 5, y: 6, vx: 1, vy: 1, owner: 0, type: 2 },
   ],
-  powerups: [{ id: 7, type: 2, x: 400, y: 300, tele: false }, { id: 8, type: 8, x: 410, y: 310, tele: true }],
+  powerups: [{ id: 7, type: 2, x: 400, y: 300, tele: false, blink: true }, { id: 8, type: 8, x: 410, y: 310, tele: true, blink: false }],
   mines: [{ id: 9, x: 123, y: 456, owner: 1, armed: true }, { id: 10, x: 700, y: 5, owner: 0, armed: false }],
   crates: [{ index: 12, hp: 30 }, { index: 13, hp: -1 }],
 };

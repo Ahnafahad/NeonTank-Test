@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 
-const COLORS = ['#ff0055', '#00ffff', '#ffee00', '#00ff88', '#b266ff', '#ff6600'];
+const COLORS = ['#00ffff', '#ff8800', '#ffee00', '#00ff88', '#b266ff', '#ff6600'];
 
 /** Neon confetti shower (pure CSS, no per-frame JS). Render only when the player won and effects aren't reduced. */
 export function ConfettiBurst({ count = 60 }: { count?: number }) {

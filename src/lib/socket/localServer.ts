@@ -2,6 +2,7 @@ import Peer, { DataConnection } from 'peerjs';
 import { readLagConfig, withLag } from '@/engine/multiplayer/lagSim';
 import { newMatchConfig, type MatchConfig } from '@/engine/multiplayer/matchConfig';
 import { PROTOCOL_VERSION } from '@/engine/multiplayer/netcodec';
+import { getNickname, sanitizeNick } from '@/lib/identity';
 import { clearNetlog, netlog, setRoute } from './netlog';
 import { newRoomCode } from './roomCode';
 
@@ -10,14 +11,15 @@ import { newRoomCode } from './roomCode';
 // Messages on the reliable, ordered JSON 'ctrl' channel. Game data (snapshots/inputs)
 // travels as raw binary on the separate unreliable 'fast' channel (same RTCPeerConnection).
 export type CtrlMsg =
-  | { t: 'start'; seed: number; settings: Record<string, unknown>; ver: number }
-  | { t: 'ready'; ver: number; resume?: boolean }
+  | { t: 'start'; seed: number; settings: Record<string, unknown>; ver: number; swap?: boolean; hn?: string; gn?: string }
+  | { t: 'ready'; ver: number; resume?: boolean; nick?: string }
   | { t: 'resume' }
   | { t: 'badver'; ver: number }
   | { t: 'away'; away: boolean }
   | { t: 'ping'; ts: number }
   | { t: 'pong'; ts: number }
-  | { t: 'gameover'; winner: 1 | 2; scores: { p1: number; p2: number } }
+  | { t: 'gameover'; winner: 1 | 2; scores: { p1: number; p2: number }; over?: boolean } // a round ended; over = the series is decided
+  | { t: 'round'; t0: number } // host: next round of the series starts now (t0 = host sim clock, ms)
   | { t: 'rematch' };
 
 // Namespace on the shared public PeerJS cloud so a room code can't clash with other apps.
@@ -251,6 +253,8 @@ export class LocalMultiplayerServer {
   private roomCode = newRoomCode();
   private joined = false;
   private guestReady = false;
+  private guestNick = '';
+  private matches = 0;
   private inMatch = false; // a match is live: a dropped guest gets GRACE_MS to come back
   private inGrace = false;
   private peerAway = false;
@@ -499,6 +503,7 @@ export class LocalMultiplayerServer {
           this.sendCtrl({ t: 'resume' });
           this.onResumed?.();
         } else if (!this.inGrace) {
+          this.guestNick = sanitizeNick(msg.nick);
           this.guestReady = true;
           this.onReady?.();
         }
@@ -564,10 +569,10 @@ export class LocalMultiplayerServer {
 
   /** New seed + the host's current gameplay settings, announced to the guest. */
   startMatch(settings: object): MatchConfig {
-    const cfg = newMatchConfig(settings);
+    const cfg = newMatchConfig(settings, this.matches++ % 2 === 1, getNickname(), this.guestNick); // every other match swaps sides
     this.matchConfig = cfg;
     this.inMatch = true;
-    this.sendCtrl({ t: 'start', seed: cfg.seed, settings: cfg.settings, ver: PROTOCOL_VERSION });
+    this.sendCtrl({ t: 'start', seed: cfg.seed, settings: cfg.settings, ver: PROTOCOL_VERSION, swap: cfg.swap, hn: cfg.hostNick, gn: cfg.guestNick });
     return cfg;
   }
 

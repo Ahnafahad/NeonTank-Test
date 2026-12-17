@@ -18,7 +18,8 @@ export type LANRole = 'host' | 'guest';
 export interface LANNetworkCallbacks {
   onInputs?: (latestSeq: number, inputs: NetInput[]) => void; // host: guest inputs
   onSnapshot?: (snapshot: NetSnapshot) => void; // guest: authoritative host state
-  onGameOver?: (winner: 1 | 2, scores: { p1: number; p2: number }) => void; // guest
+  onGameOver?: (winner: 1 | 2, scores: { p1: number; p2: number }, over: boolean) => void; // guest: a round ended (over = series decided)
+  onRound?: (t0: number) => void; // guest: the host started the next round
   onStart?: (cfg: MatchConfig) => void; // a (re)match is starting
   onRematch?: () => void; // opponent asked for a rematch
   onConnectionLost?: () => void;
@@ -87,13 +88,16 @@ export class LANNetworkManager {
     switch (msg.t) {
       case 'start':
         this.wantRematch = this.peerWantsRematch = false;
-        this.callbacks.onStart?.({ seed: msg.seed, settings: msg.settings });
+        this.callbacks.onStart?.(this.client?.matchConfig ?? { seed: msg.seed, settings: msg.settings, swap: false, hostNick: '', guestNick: '' });
         break;
       case 'away':
         this.callbacks.onPeerStatus?.(msg.away ? 'away' : 'ok');
         break;
       case 'gameover':
-        this.callbacks.onGameOver?.(msg.winner, msg.scores);
+        this.callbacks.onGameOver?.(msg.winner, msg.scores, msg.over !== false);
+        break;
+      case 'round':
+        if (Number.isFinite(msg.t0)) this.callbacks.onRound?.(msg.t0);
         break;
       case 'rematch':
         this.peerWantsRematch = true;
@@ -147,9 +151,15 @@ export class LANNetworkManager {
     return getRoute();
   }
 
-  public sendGameOver(winner: 1 | 2, scores: { p1: number; p2: number }): void {
-    this.server?.matchEnded();
-    this.server?.sendCtrl({ t: 'gameover', winner, scores });
+  /** Host: a round ended. `over` = the whole series is decided (a later disconnect is then a plain leave). */
+  public sendGameOver(winner: 1 | 2, scores: { p1: number; p2: number }, over: boolean): void {
+    if (over) this.server?.matchEnded();
+    this.server?.sendCtrl({ t: 'gameover', winner, scores, over });
+  }
+
+  /** Host: the next round of the series starts now. */
+  public sendRound(t0: number): void {
+    this.server?.sendCtrl({ t: 'round', t0 });
   }
 
   /** Host: begin a new match (fresh seed) and tell the guest. */

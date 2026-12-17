@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useSyncExternalStore } from 'react'
 import { useLANMultiplayer } from '../../hooks/useLANMultiplayer';
 import { getNetlog, subscribeNetlog } from '../../lib/socket/netlog';
 import { ROOM_CODE_LEN, ROOM_CODE_RE, cleanRoomCode } from '../../lib/socket/roomCode';
+import { getNickname } from '../../lib/identity';
 import { checkNetwork, describeCheck } from '../../lib/socket/netcheck';
 
 interface LANLobbyProps {
@@ -90,6 +91,8 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
   const [countdown, setCountdown] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
+  const [nick, setNick] = useState('');
+  useEffect(() => setNick(getNickname()), []);
   const [codeFocused, setCodeFocused] = useState(false);
   const [check, setCheck] = useState<{ text: string; ok: boolean } | 'running' | null>(null);
   const { state, startHosting, joinGame, disconnect, getServer, getClient, readyUp, releaseConnection } = useLANMultiplayer();
@@ -238,6 +241,7 @@ export const LANLobby: React.FC<LANLobbyProps> = ({ onBack, onGameStart, initial
         <p className="text-gray-400 text-lg mb-12 text-center">
           Play a friend anywhere. Direct connection, no account needed.
         </p>
+        {nick && <p className="text-cyan-300 text-sm -mt-8 mb-8" data-testid="lobby-nick">Playing as {nick}</p>}
 
         <div className="flex flex-col md:flex-row gap-6 mb-12 w-full max-w-4xl px-4">
           <button

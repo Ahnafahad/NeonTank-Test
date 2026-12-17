@@ -7,12 +7,17 @@ export type PowerUpType = 'HEALTH' | 'SPEED' | 'SHOTGUN' | 'LASER' | 'SHIELD' | 
 // Index = wire id in the snapshot codec. Append only.
 export const POWERUP_TYPES: PowerUpType[] = ['HEALTH', 'SPEED', 'SHOTGUN', 'LASER', 'SHIELD', 'BOUNCE', 'SPREAD', 'MINE', 'CLOAK'];
 
+export const POWERUP_LIFE = 720; // ticks (12 s) a collectable power-up stays before it despawns
+const BLINK_AT = POWERUP_LIFE - 120; // blink for the last 2 s
+
 export class PowerUp {
   public pos: Vector;
   public type: PowerUpType;
   public radius: number;
   public pulse: number;
   public active: boolean;
+  public life = 0; // ticks spent collectable (host-simulated; the guest just sees the removal)
+  public blinking = false; // last 2 s before despawn
   public spawnTimer = 0; // >0: telegraph ghost, not collectable yet (frames)
   public id: string;
   public netId: number = 0; // small numeric id used by the P2P snapshot codec
@@ -30,6 +35,14 @@ export class PowerUp {
   update(): void {
     this.pulse += 0.05;
     if (this.spawnTimer > 0) this.spawnTimer--;
+    else {
+      this.life++;
+      this.blinking = this.life >= BLINK_AT;
+    }
+  }
+
+  get expired(): boolean {
+    return this.life >= POWERUP_LIFE;
   }
 
   draw(ctx: CanvasRenderingContext2D): void {
@@ -51,6 +64,7 @@ export class PowerUp {
       return;
     }
 
+    if (this.blinking && Math.floor(performance.now() / 120) % 2 === 0) return; // about to vanish
     const s = 1 + Math.sin(this.pulse) * 0.2;
     ctx.save();
     ctx.translate(this.pos.x, this.pos.y);
@@ -61,7 +75,7 @@ export class PowerUp {
 
     switch (this.type) {
       case 'SPEED':
-        color = '#00ffff';
+        color = '#b6ff00';
         label = '>>';
         break;
       case 'HEALTH':
