@@ -7,6 +7,7 @@ import type { Wall } from '../entities/Wall';
 import type { Hazard } from '../entities/Hazard';
 import type { Particle } from '../entities/Particle';
 import type { Mine } from '../entities/Mine';
+import type { Fx } from '../fx/Fx';
 import { drawPad, type Pad, type SweepLaser } from '../entities/MapGadgets';
 
 export interface RenderableEntities {
@@ -43,7 +44,8 @@ export class RenderSystem {
     entities: RenderableEntities,
     suddenDeath: SuddenDeathRenderState,
     roundWinner: number | null,
-    scores: GameScores
+    scores: GameScores,
+    fx?: Fx
   ): void {
     // Background
     ctx.fillStyle = Constants.BACKGROUND_COLOR;
@@ -51,6 +53,7 @@ export class RenderSystem {
 
     // Grid
     this.drawGrid(ctx);
+    fx?.drawUnder(ctx, entities.powerups);
 
     // Draw Hazards
     for (const h of entities.hazards) {
@@ -75,17 +78,16 @@ export class RenderSystem {
     }
 
     // Draw Tanks
-    entities.tanks[0].draw(ctx);
-    entities.tanks[1].draw(ctx);
-
-    // Draw Bullets
-    for (const b of entities.bullets) {
-      b.draw(ctx);
-    }
-
-    // Draw Particles
-    for (const p of entities.particles) {
-      p.draw(ctx);
+    if (fx) {
+      fx.drawTank(ctx, entities.tanks[0], 0);
+      fx.drawTank(ctx, entities.tanks[1], 1);
+      fx.drawBullets(ctx);
+      fx.drawOver(ctx);
+    } else {
+      entities.tanks[0].draw(ctx);
+      entities.tanks[1].draw(ctx);
+      for (const b of entities.bullets) b.draw(ctx);
+      for (const p of entities.particles) p.draw(ctx);
     }
 
     // Draw Sudden Death Walls

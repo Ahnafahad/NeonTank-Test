@@ -157,6 +157,11 @@ export function OptionsMenu({ onBack }: OptionsMenuProps) {
           >
             <div className="space-y-4">
               <Toggle
+                label="Reduce Effects (no shake, flashes, hit-stop, confetti, vignette)"
+                value={settings.reduceEffects}
+                onChange={(v) => settings.updateSetting('reduceEffects', v)}
+              />
+              <Toggle
                 label="Particle Effects"
                 value={settings.particleEffects}
                 onChange={(v) => settings.updateSetting('particleEffects', v)}

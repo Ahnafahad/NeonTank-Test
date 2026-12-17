@@ -68,6 +68,7 @@ export class Tank {
   public bounceTimer = 0;
   public mines = 0; // mines carried
   public mineHeld = false; // key edge detection
+  public fireLocked = false; // round-start countdown: movement allowed, shooting not
   public aimInput: number | null = null; // set by Game each tick (AI / twin-stick / touch assist)
   public cloakAlpha = 1; // how visible this tank is to the local viewer (set by Game before draw)
   private ringCd = 0;
@@ -183,7 +184,7 @@ export class Tank {
     // Shooting & Charging Logic
     if (this.cooldown > 0) this.cooldown--;
 
-    if (keys[this.controls.shoot]) {
+    if (keys[this.controls.shoot] && !this.fireLocked) {
       if (!this.isReloading && this.ammo > 0) {
         if (settings.charging) {
           this.chargeLevel++;

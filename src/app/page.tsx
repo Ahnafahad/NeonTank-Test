@@ -11,6 +11,7 @@ import { Constants } from '@/engine/utils/Constants';
 import { Vector } from '@/engine/utils/Vector';
 import { MobileControls } from '@/components/mobile';
 import { GameHud } from '@/components/GameHud';
+import { ConfettiBurst } from '@/components/ConfettiBurst';
 import { useWakeLock } from '@/hooks/useWakeLock';
 import { ROOM_CODE_RE } from '@/lib/socket/roomCode';
 import { LANLobby } from '@/components/menus/LANLobby';
@@ -30,6 +31,26 @@ export default function HomePage() {
     <Suspense fallback={<div className="min-h-screen bg-[#050505]" />}>
       <GameContent />
     </Suspense>
+  );
+}
+
+/** Score that ticks up from its previous value (the winner's) with a pop, so the point is felt. */
+function Tally({ value, won, color }: { value: number; won: boolean; color: string }) {
+  const [shown, setShown] = useState(won ? Math.max(0, value - 1) : value);
+  useEffect(() => {
+    if (!won) return;
+    const id = window.setTimeout(() => setShown(value), 450);
+    return () => clearTimeout(id);
+  }, [won, value]);
+  return (
+    <span
+      key={shown}
+      className="inline-block"
+      style={{ color, animation: won && shown === value ? 'ntd-pop 0.45s ease-out' : undefined }}
+    >
+      {shown}
+      <style>{`@keyframes ntd-pop{0%{transform:scale(1)}40%{transform:scale(1.7)}100%{transform:scale(1)}}`}</style>
+    </span>
   );
 }
 
@@ -452,9 +473,20 @@ function GameContent() {
         ? 'YOU WIN'
         : (mode === 'ai' ? 'CPU WINS' : 'BLUE WINS');
 
+    const reduce = useSettingsStore.getState().reduceEffects;
+    const iWon = mode === 'local' || (mode === 'lan' ? lastWinner === myId : lastWinner === 1);
+    const winColor = lastWinner === 1 ? '#ff0055' : '#00ffff';
     return (
-      <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4">
-        <div className="bg-black/80 backdrop-blur-md p-8 rounded-xl border border-gray-700 text-center">
+      <div
+        className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4 relative overflow-hidden"
+        style={{
+          // win: the winner's colour floods the backdrop; defeat: the whole screen desaturates
+          background: iWon && !reduce ? `radial-gradient(circle at 50% 45%, ${winColor}40, #050505 70%)` : undefined,
+          filter: !iWon && !reduce ? 'grayscale(0.85) brightness(0.85)' : undefined,
+        }}
+      >
+        {iWon && !reduce && <ConfettiBurst />}
+        <div className="relative z-10 bg-black/80 backdrop-blur-md p-8 rounded-xl border border-gray-700 text-center">
           <h2
             className="text-5xl font-bold mb-4 uppercase"
             style={{ color: lastWinner === 1 ? '#ff0055' : '#00ffff' }}
@@ -469,9 +501,9 @@ function GameContent() {
           )}
 
           <div className="text-3xl font-bold mb-8">
-            <span className="text-[#ff0055]">{scores.p1}</span>
+            <Tally value={scores.p1} won={lastWinner === 1} color="#ff0055" />
             <span className="text-white mx-4">-</span>
-            <span className="text-[#00ffff]">{scores.p2}</span>
+            <Tally value={scores.p2} won={lastWinner === 2} color="#00ffff" />
           </div>
 
           {mode === 'lan' && (rematchWaiting || peerWantsRematch) && (
@@ -482,6 +514,7 @@ function GameContent() {
 
           <div className="flex gap-4 justify-center flex-wrap">
             <button
+              autoFocus
               onClick={handleRematch}
               disabled={rematchWaiting}
               className="px-8 py-4 text-xl font-bold border-2 border-white text-white rounded-full hover:bg-white hover:text-black transition-all uppercase disabled:opacity-50 disabled:cursor-not-allowed"

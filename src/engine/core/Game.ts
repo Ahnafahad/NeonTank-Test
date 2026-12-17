@@ -13,6 +13,8 @@ import { Vector } from '../utils/Vector';
 import { Wall } from '../entities/Wall';
 import { Hazard } from '../entities/Hazard';
 import { Particle } from '../entities/Particle';
+import { Fx, COUNTDOWN_TICKS, END_BEAT_MS } from '../fx/Fx';
+import { sfx } from '../fx/Sfx';
 import { InputManager } from './InputManager';
 import { TankAI, AIDifficulty } from '../ai';
 import { NetworkManager } from '../multiplayer/NetworkManager';
@@ -139,7 +141,12 @@ export class Game {
   private lasers: SweepLaser[] = [];
   private mines: Mine[] = [];
   private spawns = { p1: new Vector(100, 350), p2: new Vector(900, 350) };
-  private particles: Particle[] = [];
+  private particles: Particle[] = []; // legacy; effects live in Fx
+  private fx = new Fx();
+  private countdown = 0; // sim ticks of round-start countdown left (firing is locked meanwhile)
+  private finishing = false; // death/time-up beat: sim frozen ~1.3 s so the explosion and banner are seen
+  private beatLeft = 0;
+  private shakeO = { x: 0, y: 0 };
 
   // Scores
   private scores = { p1: 0, p2: 0 };
@@ -407,13 +414,6 @@ export class Game {
     }
   }
 
-  private createExplosion(x: number, y: number, color: string, count: number): void {
-    if (!this.settings.particleEffects) return;
-
-    const explosionParticles = this.entitySystem.createExplosion(x, y, color, count);
-    this.particles.push(...explosionParticles);
-  }
-
   private setupNetworkCallbacks(): void {
     if (!this.networkManager) return;
 
@@ -452,8 +452,9 @@ export class Game {
         onGameOver: (winner, scores) => {
           this.scores = { p1: scores.p1, p2: scores.p2 };
           this.lastWinner = winner;
-          this.state = 'gameover';
-          if (this.animationFrameId) cancelAnimationFrame(this.animationFrameId);
+          // the host's last snapshot may never arrive: make sure the loser is shown dying
+          (winner === 1 ? this.p2 : this.p1).dead = true;
+          this.beginFinish();
         },
       });
     }
@@ -540,7 +541,6 @@ export class Game {
   }
 
   private applyNetTank(tank: Tank, nt: NetTank, ownPose: boolean): void {
-    const wasDead = tank.dead;
     tank.health = nt.health;
     tank.dead = !nt.alive;
     tank.ammo = nt.ammo;
@@ -563,7 +563,6 @@ export class Game {
       tank.pos.y = nt.y;
       tank.angle = nt.rot;
     }
-    if (!wasDead && tank.dead) this.createExplosion(nt.x, nt.y, tank.color, 50);
   }
 
   /** Guest: same movement step the host uses (no shooting; the host spawns bullets). */
@@ -664,12 +663,7 @@ export class Game {
       seen.add(nb.id);
       bullets.push(bullet);
     }
-    for (const [id, bullet] of this.netBullets) {
-      if (!seen.has(id)) {
-        this.createExplosion(bullet.pos.x, bullet.pos.y, bullet.color, 5);
-        this.netBullets.delete(id);
-      }
-    }
+    for (const id of this.netBullets.keys()) if (!seen.has(id)) this.netBullets.delete(id);
     this.bullets = bullets;
 
     const powerups: PowerUp[] = [];
@@ -699,12 +693,7 @@ export class Game {
       liveMines.add(nm.id);
       mines.push(m);
     }
-    for (const [id, m] of this.netMines) {
-      if (!liveMines.has(id)) {
-        this.createExplosion(m.x, m.y, '#ff3333', 30);
-        this.netMines.delete(id);
-      }
-    }
+    for (const id of this.netMines.keys()) if (!liveMines.has(id)) this.netMines.delete(id);
     this.mines = mines;
   }
 
@@ -792,24 +781,6 @@ export class Game {
   private applyNonPlayerGameState(state: GameStateSnapshot): void {
     // Merge delta state with last full state
     const mergedState = this.mergeDeltaState(state, this.lastServerState);
-
-    // VFX: Detect removed bullets from server state to trigger explosions
-    if (state.removedBullets && state.removedBullets.length > 0) {
-      for (const bulletId of state.removedBullets) {
-        const bullet = this.bullets.find(b => b.id === bulletId);
-        if (bullet) {
-          this.createExplosion(bullet.pos.x, bullet.pos.y, bullet.color, 5);
-        }
-      }
-    } else if (this.lastServerState) {
-      // Fallback: compare full states if no removedBullets provided
-      const currentBulletIds = new Set(mergedState.bullets.map(b => b.id));
-      for (const prevBullet of this.lastServerState.bullets) {
-        if (!currentBulletIds.has(prevBullet.id)) {
-          this.createExplosion(prevBullet.x, prevBullet.y, prevBullet.color, 5);
-        }
-      }
-    }
 
     // Apply bullet states - reuse existing instances to preserve trails
     const existingBullets = new Map<string, Bullet>();
@@ -1335,10 +1306,14 @@ export class Game {
   }
 
   private update(deltaMultiplier: number = 1.0): void {
-    if (this.state !== 'playing') return;
+    if (this.state !== 'playing' || this.finishing) return;
 
     this.simTicks++;
     this.simTimeMs += Game.TICK_MS;
+    // Round-start countdown: tanks may move but nobody can fire or lay mines
+    const locked = this.countdown > 0;
+    if (locked) this.countdown--;
+    this.p1.fireLocked = this.p2.fireLocked = locked;
     const keys = this.inputManager.getKeyboardState();
 
     // Handle online mode with client-side prediction
@@ -1398,17 +1373,7 @@ export class Game {
         const b = this.bullets[i];
         b.update(this.walls, this.crates);
 
-        if (!b.active) {
-          this.createExplosion(b.pos.x, b.pos.y, b.color, 5);
-          this.bullets.splice(i, 1);
-        }
-      }
-
-      for (let i = this.particles.length - 1; i >= 0; i--) {
-        this.particles[i].update();
-        if (this.particles[i].isDead()) {
-          this.particles.splice(i, 1);
-        }
+        if (!b.active) this.bullets.splice(i, 1);
       }
 
       // Server will update remote player and game state via callbacks
@@ -1486,7 +1451,7 @@ export class Game {
 
   private tryDropMine(t: Tank, keys: Record<string, boolean>): void {
     const held = !!keys[t.controls.mine];
-    if (held && !t.mineHeld && t.mines > 0 && !t.dead) {
+    if (held && !t.mineHeld && t.mines > 0 && !t.dead && this.countdown === 0) {
       t.mines--;
       const mine = new Mine(t.pos.x, t.pos.y, t.id);
       mine.netId = this.nextNetId++ & 0xffff;
@@ -1521,8 +1486,6 @@ export class Game {
     const d1 = this.p1.dead;
     const d2 = this.p2.dead;
     if (!d1 && !d2) return false;
-    if (d1) this.createExplosion(this.p1.pos.x, this.p1.pos.y, this.p1.color, 50);
-    if (d2) this.createExplosion(this.p2.pos.x, this.p2.pos.y, this.p2.color, 50);
     this.endGame(d1 && d2 ? (this.rng() < 0.5 ? 1 : 2) : d1 ? 2 : 1);
     return true;
   }
@@ -1590,7 +1553,6 @@ export class Game {
       for (const t of [this.p1, this.p2]) {
         if (!t.dead && Math.hypot(t.pos.x - m.x, t.pos.y - m.y) < BALANCE.mine.blast) t.hit(false, BALANCE.mine.damage);
       }
-      this.createExplosion(m.x, m.y, '#ff3333', 30);
       this.mines.splice(i, 1);
     }
 
@@ -1600,7 +1562,6 @@ export class Game {
       b.update(this.walls, this.crates);
 
       if (!b.active) {
-        this.createExplosion(b.pos.x, b.pos.y, b.color, 5);
         this.bullets.splice(i, 1);
         continue;
       }
@@ -1621,21 +1582,12 @@ export class Game {
         ) {
           tank.hit(false, b.damage);
           b.active = false;
-          this.createExplosion(b.pos.x, b.pos.y, b.color, 8);
           break;
         }
       }
 
       if (!b.active) {
         this.bullets.splice(i, 1);
-      }
-    }
-
-    // Update particles
-    for (let i = this.particles.length - 1; i >= 0; i--) {
-      this.particles[i].update();
-      if (this.particles[i].isDead()) {
-        this.particles.splice(i, 1);
       }
     }
 
@@ -1656,7 +1608,8 @@ export class Game {
     displayHeight: number,
     dpr: number = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
   ): void {
-    const cappedDpr = Math.min(Math.max(dpr, 1), 2);
+    const coarse = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
+    const cappedDpr = Math.min(Math.max(dpr, 1), coarse ? 1.5 : 2);
     const backingWidth = Math.max(1, Math.round(displayWidth * cappedDpr));
     const backingHeight = Math.max(1, Math.round(displayHeight * cappedDpr));
     if (this.canvas.width !== backingWidth) {
@@ -1676,6 +1629,11 @@ export class Game {
     if (isGuest) {
       this.interpolateWorld(performance.now());
     }
+    // Derive every visual/sound event from what changed on screen (identical on host, guest, local, AI)
+    const tanks: [Tank, Tank] = [this.p1, this.p2];
+    this.fx.observe(tanks, this.bullets, this.powerups, this.mines, this.crates);
+    this.fx.update(tanks);
+    this.fx.countdown(this.countdown);
     const o = this.renderOffset;
     const shifted = isGuest && (o.x !== 0 || o.y !== 0);
     if (shifted) {
@@ -1698,6 +1656,12 @@ export class Game {
     this.ctx.fillStyle = Constants.BACKGROUND_COLOR;
     this.ctx.fillRect(0, 0, cw, ch);
     this.ctx.setTransform(scale, 0, 0, scale, offsetX, offsetY);
+    // Camera: round-start zoom settle + directional shake (both off with Reduce effects)
+    const z = this.fx.zoom(this.countdown);
+    this.fx.shakeOffset(this.shakeO);
+    this.ctx.translate(Constants.GAME_WIDTH / 2 + this.shakeO.x, Constants.GAME_HEIGHT / 2 + this.shakeO.y);
+    this.ctx.scale(z, z);
+    this.ctx.translate(-Constants.GAME_WIDTH / 2, -Constants.GAME_HEIGHT / 2);
 
     try {
       // Delegate to RenderSystem
@@ -1722,10 +1686,12 @@ export class Game {
           warn: this.ringWarn,
         },
         this.roundWinner,
-        this.scores
+        this.scores,
+        this.fx
       );
     } finally {
       this.ctx.restore();
+      this.fx.drawScreen(this.ctx, cw, ch, scale, this.countdown);
       if (shifted) {
         this.p2.pos.x -= o.x;
         this.p2.pos.y -= o.y;
@@ -1748,8 +1714,13 @@ export class Game {
     }
     if (steps === Game.MAX_STEPS) this.accumulator = 0; // too far behind: drop the backlog
 
-    this.draw();
+    // Hit-stop is purely visual: the sim above kept running, we just hold the previous picture briefly
+    if (!this.fx.tick(currentTime)) this.draw();
 
+    if (this.finishing && this.state === 'playing' && (this.beatLeft -= frameMs) <= 0) {
+      this.state = 'gameover';
+      return;
+    }
     if (this.state === 'playing') {
       this.animationFrameId = requestAnimationFrame(this.gameLoop);
     }
@@ -1757,6 +1728,12 @@ export class Game {
 
   public start(): void {
     this.state = 'playing';
+    this.finishing = false;
+    this.countdown = COUNTDOWN_TICKS;
+    const guest = this.mode === 'lan' && !!this.lanNetworkManager && !this.lanNetworkManager.isHost();
+    this.fx.viewer = this.mode === 'local' ? -1 : guest ? 1 : 0;
+    this.fx.hitDelayMs = guest ? Game.INTERP_DELAY_MS : 0;
+    sfx.startMusic();
     this.lastPowerUpTime = this.simTimeMs;
     this.lastFrameTime = 0;
     this.accumulator = 0;
@@ -1788,6 +1765,7 @@ export class Game {
     this.bullets = [];
     this.particles = [];
     this.powerups = [];
+    this.fx.reset();
     this.createMap();
 
     this.p1 = new Tank(1, this.spawns.p1.x, this.spawns.p1.y, Constants.PLAYER1_COLOR, this.p1.controls);
@@ -1821,9 +1799,16 @@ export class Game {
     this.start();
   }
 
-  private endGame(winnerId: number): void {
-    this.state = 'gameover';
+  /** Freeze the sim for a short beat (explosion + "P1 +1" banner), then the loop moves to 'gameover'. */
+  private beginFinish(): void {
+    if (this.finishing) return;
+    this.finishing = true;
+    this.beatLeft = END_BEAT_MS;
+    this.fx.roundEnd((this.lastWinner ?? 1) as 1 | 2, this.scores.p1, this.scores.p2);
+  }
 
+  private endGame(winnerId: number): void {
+    if (this.finishing) return;
     if (winnerId === 1) this.scores.p1++;
     else this.scores.p2++;
     this.lastWinner = winnerId === 1 ? 1 : 2;
@@ -1833,10 +1818,7 @@ export class Game {
       this.lanNetworkManager.sendGameOver(this.lastWinner, { p1: this.scores.p1, p2: this.scores.p2 });
     }
 
-    // Trigger game over callback (will be handled by React component)
-    if (this.animationFrameId) {
-      cancelAnimationFrame(this.animationFrameId);
-    }
+    this.beginFinish();
   }
 
   public getWinner(): 1 | 2 | null {
@@ -1886,6 +1868,8 @@ export class Game {
       cancelAnimationFrame(this.animationFrameId);
     }
     this.lanNetworkManager?.setCallbacks({ onInputs: undefined, onSnapshot: undefined, onGameOver: undefined });
+    this.fx.reset();
+    sfx.stopMusic();
     this.inputManager.destroy();
   }
 

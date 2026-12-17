@@ -84,6 +84,7 @@ export interface GameSettings {
   weather: WeatherType;
   particleDensity: number;        // 10-200% count
   damageNumbers: boolean;         // Floating damage text
+  reduceEffects: boolean;         // Master off-switch: shake, hit-stop, flashes, confetti, heavy particles, vignette
 
   // GAMEPLAY MODS
   friendlyFire: boolean;          // Can hit yourself
@@ -163,6 +164,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   weather: 'none',
   particleDensity: 100,
   damageNumbers: true,
+  reduceEffects: false,
 
   // Gameplay mods
   friendlyFire: false,
