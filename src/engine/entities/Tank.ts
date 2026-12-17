@@ -150,9 +150,7 @@ export class Tank {
       }
     }
 
-    const currentSpeed = this.speedTimer > 0 ? this.baseSpeed * 1.8 : this.baseSpeed;
-
-    // Directional Movement Logic
+    // Directional input (last key wins per axis)
     let moveX = 0;
     let moveY = 0;
 
@@ -161,59 +159,7 @@ export class Tank {
     if (keys[this.controls.left]) moveX = -1;
     if (keys[this.controls.right]) moveX = 1;
 
-    if (moveX !== 0 || moveY !== 0) {
-      // Only rotate based on movement if not AI-controlled
-      // AI sets angle explicitly before update() is called
-      if (!this.isAIControlled) {
-        const targetAngle = Math.atan2(moveY, moveX);
-        let diff = targetAngle - this.angle;
-        while (diff <= -Math.PI) diff += Math.PI * 2;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-
-        if (Math.abs(diff) < this.rotationSpeed) {
-          this.angle = targetAngle;
-        } else {
-          this.angle += Math.sign(diff) * this.rotationSpeed;
-        }
-      }
-
-      const velocity = new Vector(moveX, moveY).normalize().mult(currentSpeed);
-      const nextPos = this.pos.add(velocity);
-
-      let collided = false;
-      if (
-        nextPos.x - 15 < 0 ||
-        nextPos.x + 15 > Constants.GAME_WIDTH ||
-        nextPos.y - 15 < 0 ||
-        nextPos.y + 15 > Constants.GAME_HEIGHT
-      )
-        collided = true;
-
-      const allWalls = [...walls, ...crates];
-      if (!collided) {
-        for (const w of allWalls) {
-          if (!w.active) continue;
-          if (
-            nextPos.x + 10 > w.x &&
-            nextPos.x - 10 < w.x + w.w &&
-            nextPos.y + 10 > w.y &&
-            nextPos.y - 10 < w.y + w.h
-          ) {
-            collided = true;
-            break;
-          }
-        }
-      }
-
-      if (!enemyTank.dead) {
-        const dist = nextPos.sub(enemyTank.pos).mag();
-        if (dist < 35) collided = true;
-      }
-
-      if (!collided) {
-        this.pos = nextPos;
-      }
-    }
+    this.applyMovement(moveX, moveY, walls, crates, enemyTank);
 
     // Shooting & Charging Logic
     if (this.cooldown > 0) this.cooldown--;
@@ -243,6 +189,68 @@ export class Tank {
     }
 
     return newBullets;
+  }
+
+  /**
+   * Rotation + wall/tank-collision movement for one tick. Shared by the host sim
+   * and the guest's client-side prediction so both move identically.
+   */
+  applyMovement(moveX: number, moveY: number, walls: Wall[], crates: Wall[], enemyTank: Tank): void {
+    if (moveX === 0 && moveY === 0) return;
+
+    const currentSpeed = this.speedTimer > 0 ? this.baseSpeed * 1.8 : this.baseSpeed;
+
+    // Only rotate based on movement if not AI-controlled
+    // AI sets angle explicitly before update() is called
+    if (!this.isAIControlled) {
+      const targetAngle = Math.atan2(moveY, moveX);
+      let diff = targetAngle - this.angle;
+      while (diff <= -Math.PI) diff += Math.PI * 2;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+
+      if (Math.abs(diff) < this.rotationSpeed) {
+        this.angle = targetAngle;
+      } else {
+        this.angle += Math.sign(diff) * this.rotationSpeed;
+      }
+    }
+
+    const velocity = new Vector(moveX, moveY).normalize().mult(currentSpeed);
+    const nextPos = this.pos.add(velocity);
+
+    let collided = false;
+    if (
+      nextPos.x - 15 < 0 ||
+      nextPos.x + 15 > Constants.GAME_WIDTH ||
+      nextPos.y - 15 < 0 ||
+      nextPos.y + 15 > Constants.GAME_HEIGHT
+    )
+      collided = true;
+
+    const allWalls = [...walls, ...crates];
+    if (!collided) {
+      for (const w of allWalls) {
+        if (!w.active) continue;
+        if (
+          nextPos.x + 10 > w.x &&
+          nextPos.x - 10 < w.x + w.w &&
+          nextPos.y + 10 > w.y &&
+          nextPos.y - 10 < w.y + w.h
+        ) {
+          collided = true;
+          break;
+        }
+      }
+    }
+
+    if (!enemyTank.dead) {
+      const dist = nextPos.sub(enemyTank.pos).mag();
+      if (dist < 35) collided = true;
+    }
+
+    if (!collided) {
+      this.pos = nextPos;
+    }
   }
 
   startReload(): void {

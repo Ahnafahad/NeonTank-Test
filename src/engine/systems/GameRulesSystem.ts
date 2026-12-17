@@ -19,7 +19,8 @@ export class GameRulesSystem {
     inset: 0
   };
 
-  constructor(startTime: number) {
+  // `now` lets the game drive time from its fixed-step tick counter instead of the wall clock.
+  constructor(startTime: number, private now: () => number = Date.now) {
     this.gameStartTime = startTime;
   }
 
@@ -37,7 +38,7 @@ export class GameRulesSystem {
       return null;
     }
 
-    const elapsed = Date.now() - this.gameStartTime;
+    const elapsed = this.now() - this.gameStartTime;
     const timeLimit = settings.timeLimitSeconds * 1000;
 
     if (elapsed < timeLimit) {
@@ -74,7 +75,7 @@ export class GameRulesSystem {
       return this.suddenDeathState;
     }
 
-    const elapsed = Date.now() - this.gameStartTime;
+    const elapsed = this.now() - this.gameStartTime;
 
     // Activate sudden death if time reached
     if (elapsed > Constants.SUDDEN_DEATH_TIME && !this.suddenDeathState.active) {
@@ -110,7 +111,7 @@ export class GameRulesSystem {
    * Get current game time in milliseconds
    */
   public getGameTime(): number {
-    return Date.now() - this.gameStartTime;
+    return this.now() - this.gameStartTime;
   }
 
   /**

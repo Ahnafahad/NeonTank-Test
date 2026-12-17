@@ -11,6 +11,7 @@ export class PowerUp {
   public pulse: number;
   public active: boolean;
   public id: string;
+  public netId: number = 0; // small numeric id used by the P2P snapshot codec
 
   constructor(x: number, y: number, type: PowerUpType, id?: string) {
     this.pos = new Vector(x, y);

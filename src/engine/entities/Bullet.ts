@@ -16,6 +16,7 @@ export class Bullet {
   public type: BulletType;
   public damage: number;
   public bounces: number;
+  public netId: number = 0; // small numeric id used by the P2P snapshot codec
 
   // Trail system
   public positionHistory: Vector[] = [];

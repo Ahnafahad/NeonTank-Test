@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback } from 'react';
+import type { ReactNode } from 'react';
 import { useOrientation, useIsMobile } from '@/hooks/useResponsiveCanvas';
 import { Vector } from '@/engine/utils/Vector';
 import Joystick from './Joystick';
@@ -20,6 +20,9 @@ interface MobileControlsProps {
   p1ChargeLevel?: number;
   p2ChargeLevel?: number;
   isOnlineMode?: boolean;
+  singlePlayer?: boolean;
+  localPlayer?: 1 | 2;
+  children?: ReactNode;
 }
 
 export default function MobileControls({
@@ -36,75 +39,128 @@ export default function MobileControls({
   p1ChargeLevel = 0,
   p2ChargeLevel = 0,
   isOnlineMode = false,
+  singlePlayer,
+  localPlayer = 1,
+  children,
 }: MobileControlsProps) {
   const orientation = useOrientation();
   const isMobile = useIsMobile();
 
-  // Don't render on desktop
-  if (!isMobile) return null;
+  // Don't render controls on desktop
+  if (!isMobile) return <>{children}</>;
 
   const p1Color = '#ff0055';
   const p2Color = '#00ffff';
+  const isSinglePlayer = singlePlayer ?? isOnlineMode;
 
-  // Online mode: Show only P1 controls with joystick on left, shoot button on right
-  if (isOnlineMode) {
+  // Single-player modes (AI / Online): one joystick on the left, one FIRE button on the right
+  if (isSinglePlayer) {
+    const isP2Local = localPlayer === 2;
+    const localColor = isP2Local ? p2Color : p1Color;
+    const localLabel = isP2Local ? 'P2' : 'P1';
+    const onLocalMove = isP2Local ? onP2Move : onP1Move;
+    const onLocalMoveEnd = isP2Local ? onP2MoveEnd : onP1MoveEnd;
+    const onLocalShootStart = isP2Local ? onP2ShootStart : onP1ShootStart;
+    const onLocalShootEnd = isP2Local ? onP2ShootEnd : onP1ShootEnd;
+    const localReloading = isP2Local ? p2Reloading : p1Reloading;
+    const localChargeLevel = isP2Local ? p2ChargeLevel : p1ChargeLevel;
+
+    if (orientation === 'portrait') {
+      return (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          {children}
+          <div
+            className="shrink-0 flex items-center justify-between px-6 touch-none"
+            style={{
+              height: '148px',
+              background: 'linear-gradient(to top, rgba(0,0,0,0.9), rgba(0,0,0,0.7))',
+              borderTop: `1px solid ${localColor}4d`,
+            }}
+          >
+            <Joystick
+              size={104}
+              color={localColor}
+              playerLabel={localLabel}
+              onMove={onLocalMove}
+              onRelease={onLocalMoveEnd}
+            />
+            <ShootButton
+              size={80}
+              color={localColor}
+              onShootStart={onLocalShootStart}
+              onShootEnd={onLocalShootEnd}
+              isReloading={localReloading}
+              chargeLevel={localChargeLevel}
+            />
+          </div>
+        </div>
+      );
+    }
+
     return (
-      <div
-        className="fixed bottom-0 left-0 right-0 flex items-center justify-between px-6 touch-none"
-        style={{
-          height: '200px',
-          background: 'linear-gradient(to top, rgba(0,0,0,0.9), rgba(0,0,0,0.7))',
-          borderTop: '1px solid #333',
-        }}
-      >
-        {/* Joystick - Left Side */}
-        <div className="flex items-center justify-center">
+      <div className="flex-1 min-h-0 flex flex-row items-stretch overflow-hidden">
+        <div
+          className="shrink-0 flex items-center justify-center touch-none"
+          style={{
+            width: '128px',
+            background: 'linear-gradient(to right, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
+            borderRight: `1px solid ${localColor}4d`,
+          }}
+        >
           <Joystick
-            size={120}
-            color={p1Color}
-            playerLabel="P1"
-            onMove={onP1Move}
-            onRelease={onP1MoveEnd}
+            size={96}
+            color={localColor}
+            playerLabel={localLabel}
+            onMove={onLocalMove}
+            onRelease={onLocalMoveEnd}
           />
         </div>
 
-        {/* Shoot Button - Right Side */}
-        <div className="flex items-center justify-center">
+        {children}
+
+        <div
+          className="shrink-0 flex items-center justify-center touch-none"
+          style={{
+            width: '128px',
+            background: 'linear-gradient(to left, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
+            borderLeft: `1px solid ${localColor}4d`,
+          }}
+        >
           <ShootButton
             size={80}
-            color={p1Color}
-            onShootStart={onP1ShootStart}
-            onShootEnd={onP1ShootEnd}
-            isReloading={p1Reloading}
-            chargeLevel={p1ChargeLevel}
+            color={localColor}
+            onShootStart={onLocalShootStart}
+            onShootEnd={onLocalShootEnd}
+            isReloading={localReloading}
+            chargeLevel={localChargeLevel}
           />
         </div>
       </div>
     );
   }
 
-  // Portrait layout: P1 controls at top (near camera), P2 controls at bottom (near home button)
+  // Local 2-player portrait layout: P1 controls below HUD, P2 controls at bottom
   if (orientation === 'portrait') {
     return (
-      <>
-        {/* Player 1 Controls - Top (Near Camera) */}
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        {/* Player 1 Controls - Top */}
         <div
-          className="fixed top-0 left-0 right-0 flex items-center justify-between px-4 touch-none"
+          className="shrink-0 flex items-center justify-between px-4 touch-none"
           style={{
-            height: '150px',
+            height: '132px',
             background: 'linear-gradient(to bottom, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
             borderBottom: '1px solid rgba(255,0,85,0.3)',
           }}
         >
           <Joystick
-            size={100}
+            size={90}
             color={p1Color}
             playerLabel="P1"
             onMove={onP1Move}
             onRelease={onP1MoveEnd}
           />
           <ShootButton
-            size={70}
+            size={64}
             color={p1Color}
             onShootStart={onP1ShootStart}
             onShootEnd={onP1ShootEnd}
@@ -113,17 +169,19 @@ export default function MobileControls({
           />
         </div>
 
-        {/* Player 2 Controls - Bottom (Near Home Button) */}
+        {children}
+
+        {/* Player 2 Controls - Bottom */}
         <div
-          className="fixed bottom-0 left-0 right-0 flex items-center justify-between px-4 touch-none"
+          className="shrink-0 flex items-center justify-between px-4 touch-none"
           style={{
-            height: '150px',
+            height: '132px',
             background: 'linear-gradient(to top, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
             borderTop: '1px solid rgba(0,255,255,0.3)',
           }}
         >
           <ShootButton
-            size={70}
+            size={64}
             color={p2Color}
             onShootStart={onP2ShootStart}
             onShootEnd={onP2ShootEnd}
@@ -131,38 +189,38 @@ export default function MobileControls({
             chargeLevel={p2ChargeLevel}
           />
           <Joystick
-            size={100}
+            size={90}
             color={p2Color}
             playerLabel="P2"
             onMove={onP2Move}
             onRelease={onP2MoveEnd}
           />
         </div>
-      </>
+      </div>
     );
   }
 
-  // Landscape layout: Controls on sides
+  // Local 2-player landscape layout: Controls on sides
   return (
-    <>
+    <div className="flex-1 min-h-0 flex flex-row items-stretch overflow-hidden">
       {/* Player 1 Controls - Left Side */}
       <div
-        className="fixed left-0 top-0 bottom-0 flex flex-col items-center justify-center gap-4 touch-none"
+        className="shrink-0 flex flex-col items-center justify-center gap-3 touch-none"
         style={{
-          width: '140px',
+          width: '128px',
           background: 'linear-gradient(to right, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
           borderRight: '1px solid #333',
         }}
       >
         <Joystick
-          size={100}
+          size={92}
           color={p1Color}
           playerLabel="P1"
           onMove={onP1Move}
           onRelease={onP1MoveEnd}
         />
         <ShootButton
-          size={60}
+          size={56}
           color={p1Color}
           onShootStart={onP1ShootStart}
           onShootEnd={onP1ShootEnd}
@@ -171,24 +229,26 @@ export default function MobileControls({
         />
       </div>
 
+      {children}
+
       {/* Player 2 Controls - Right Side */}
       <div
-        className="fixed right-0 top-0 bottom-0 flex flex-col items-center justify-center gap-4 touch-none"
+        className="shrink-0 flex flex-col items-center justify-center gap-3 touch-none"
         style={{
-          width: '140px',
+          width: '128px',
           background: 'linear-gradient(to left, rgba(0,0,0,0.9), rgba(0,0,0,0.5))',
           borderLeft: '1px solid #333',
         }}
       >
         <Joystick
-          size={100}
+          size={92}
           color={p2Color}
           playerLabel="P2"
           onMove={onP2Move}
           onRelease={onP2MoveEnd}
         />
         <ShootButton
-          size={60}
+          size={56}
           color={p2Color}
           onShootStart={onP2ShootStart}
           onShootEnd={onP2ShootEnd}
@@ -196,6 +256,6 @@ export default function MobileControls({
           chargeLevel={p2ChargeLevel}
         />
       </div>
-    </>
+    </div>
   );
 }

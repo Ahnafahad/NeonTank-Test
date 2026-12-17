@@ -1,24 +1,32 @@
-import { Logger } from '@/lib/logging/Logger';
-import { LocalMultiplayerServer, LANGameState, LANMessage } from '../../lib/socket/localServer';
+import { LocalMultiplayerServer, type CtrlMsg } from '../../lib/socket/localServer';
 import { LocalMultiplayerClient } from '../../lib/socket/localClient';
-import type { Tank } from '../entities/Tank';
-import type { Bullet } from '../entities/Bullet';
+import type { MatchConfig } from './matchConfig';
+import {
+  MSG_INPUT,
+  MSG_SNAPSHOT,
+  decodeInputs,
+  decodeSnapshot,
+  encodeInputs,
+  msgType,
+  type NetInput,
+  type NetSnapshot,
+} from './netcodec';
 
 export type LANRole = 'host' | 'guest';
 
 export interface LANNetworkCallbacks {
-  onStateUpdate?: (state: LANGameState) => void;
+  onInputs?: (latestSeq: number, inputs: NetInput[]) => void; // host: guest inputs
+  onSnapshot?: (snapshot: NetSnapshot) => void; // guest: authoritative host state
+  onGameOver?: (winner: 1 | 2, scores: { p1: number; p2: number }) => void; // guest
+  onStart?: (cfg: MatchConfig) => void; // a (re)match is starting
+  onRematch?: () => void; // opponent asked for a rematch
   onConnectionLost?: () => void;
-  onInput?: (guestId: string, input: any) => void;
 }
 
 /**
- * LAN Network Manager - Optimized for local network play
- * Key differences from NetworkManager:
- * - No interpolation buffer (zero latency)
- * - No client-side prediction (not needed with <5ms latency)
- * - No delta compression (LAN bandwidth is abundant)
- * - 60 Hz tick rate (vs 30 Hz for online)
+ * Host-authoritative P2P game link (PeerJS). The host runs the simulation and sends
+ * snapshots; the guest sends inputs. Binary game data goes over the unreliable 'fast'
+ * channel, everything else over the reliable 'ctrl' channel.
  */
 export class LANNetworkManager {
   private role: LANRole;
@@ -26,6 +34,9 @@ export class LANNetworkManager {
   private client: LocalMultiplayerClient | null = null;
   private callbacks: LANNetworkCallbacks = {};
   private assignedTankId: number;
+  private wantRematch = false;
+  private peerWantsRematch = false;
+  private hostSettings: object = {};
 
   constructor(role: LANRole, serverOrClient: LocalMultiplayerServer | LocalMultiplayerClient) {
     this.role = role;
@@ -33,54 +44,53 @@ export class LANNetworkManager {
 
     if (role === 'host' && serverOrClient instanceof LocalMultiplayerServer) {
       this.server = serverOrClient;
-      this.setupHostCallbacks();
+      serverOrClient.onFastData((buf) => this.onFast(buf));
+      serverOrClient.onCtrl((msg) => this.onCtrl(msg));
+      serverOrClient.onGuestLeft(() => this.callbacks.onConnectionLost?.());
     } else if (role === 'guest' && serverOrClient instanceof LocalMultiplayerClient) {
       this.client = serverOrClient;
-      this.setupGuestCallbacks();
+      serverOrClient.onFastData((buf) => this.onFast(buf));
+      serverOrClient.onCtrl((msg) => this.onCtrl(msg));
+      serverOrClient.onDisconnect(() => this.callbacks.onConnectionLost?.());
     } else {
       throw new Error('[LANNetworkManager] Invalid role/server/client combination');
     }
   }
 
-  private setupHostCallbacks(): void {
-    if (!this.server) return;
-
-    this.server.onInput((guestId, input) => {
-      // Forward input to game engine via callback
-      Logger.debug('[LANNetworkManager] Received input from guest:', input);
-      if (this.callbacks.onInput) {
-        this.callbacks.onInput(guestId, input);
+  private onFast(buf: ArrayBuffer): void {
+    try {
+      const type = msgType(buf);
+      if (type === MSG_INPUT && this.server) {
+        const { latestSeq, inputs } = decodeInputs(buf);
+        this.callbacks.onInputs?.(latestSeq, inputs);
+      } else if (type === MSG_SNAPSHOT && this.client) {
+        this.callbacks.onSnapshot?.(decodeSnapshot(buf));
       }
-    });
-
-    this.server.onGuestLeft((guestId) => {
-      Logger.debug('[LANNetworkManager] Guest disconnected:', guestId);
-      if (this.callbacks.onConnectionLost) {
-        this.callbacks.onConnectionLost();
-      }
-    });
+    } catch {
+      // Malformed or truncated packet from the peer: drop it.
+    }
   }
 
-  private setupGuestCallbacks(): void {
-    if (!this.client) return;
-
-    this.client.onState((state) => {
-      // Apply state directly to game (no interpolation for LAN)
-      if (this.callbacks.onStateUpdate) {
-        this.callbacks.onStateUpdate(state);
-      }
-    });
-
-    this.client.onDisconnect(() => {
-      Logger.debug('[LANNetworkManager] Disconnected from host');
-      if (this.callbacks.onConnectionLost) {
-        this.callbacks.onConnectionLost();
-      }
-    });
+  private onCtrl(msg: CtrlMsg): void {
+    switch (msg.t) {
+      case 'start':
+        this.wantRematch = this.peerWantsRematch = false;
+        this.callbacks.onStart?.({ seed: msg.seed, settings: msg.settings });
+        break;
+      case 'gameover':
+        this.callbacks.onGameOver?.(msg.winner, msg.scores);
+        break;
+      case 'rematch':
+        this.peerWantsRematch = true;
+        this.callbacks.onRematch?.();
+        if (this.wantRematch && this.server) this.startMatch(this.hostSettings);
+        break;
+    }
   }
 
+  /** Merge handlers; pass `undefined` for a key to clear it. */
   public setCallbacks(callbacks: LANNetworkCallbacks): void {
-    this.callbacks = callbacks;
+    this.callbacks = { ...this.callbacks, ...callbacks };
   }
 
   public getRole(): LANRole {
@@ -99,119 +109,72 @@ export class LANNetworkManager {
     return this.role === 'guest';
   }
 
-  /**
-   * Send player input (guest only)
-   */
-  public sendInput(movement: { x: number; y: number }, shoot: boolean, chargeLevel: number): void {
-    if (this.role !== 'guest' || !this.client) return;
-
-    this.client.sendInput({
-      movement,
-      shoot,
-      chargeLevel,
-      timestamp: Date.now()
-    });
+  public getMatchConfig(): MatchConfig | null {
+    return (this.server ?? this.client)?.matchConfig ?? null;
   }
 
-  /**
-   * Broadcast game state (host only)
-   */
-  public broadcastGameState(tanks: Tank[], bullets: Bullet[]): void {
-    if (this.role !== 'host' || !this.server) return;
-
-    const state: LANGameState = {
-      tanks: tanks.map(tank => ({
-        id: tank.id.toString(),
-        position: { x: tank.pos.x, y: tank.pos.y },
-        velocity: { x: 0, y: 0 }, // Tanks don't store velocity directly
-        rotation: tank.angle,
-        health: tank.health
-      })),
-      bullets: bullets.map(bullet => ({
-        id: bullet.id.toString(),
-        position: { x: bullet.pos.x, y: bullet.pos.y },
-        velocity: { x: bullet.vel.x, y: bullet.vel.y },
-        ownerId: bullet.ownerId.toString()
-      })),
-      powerups: [], // TODO: Add power-ups if needed
-      timestamp: Date.now()
-    };
-
-    this.server.broadcastGameState(state);
+  /** Guest -> host: the last few inputs (redundancy covers a dropped packet). */
+  public sendInputs(latestSeq: number, inputs: NetInput[]): void {
+    this.client?.sendFast(encodeInputs(latestSeq, inputs));
   }
 
-  /**
-   * Start game loop (host only)
-   */
-  public startGameLoop(updateCallback: () => LANGameState): void {
-    if (this.role !== 'host' || !this.server) {
-      console.warn('[LANNetworkManager] startGameLoop called on non-host');
-      return;
-    }
-
-    this.server.startGameLoop(updateCallback);
+  /** Host -> guest: an already-encoded snapshot. */
+  public sendSnapshot(buf: ArrayBuffer): void {
+    this.server?.sendFast(buf);
   }
 
-  /**
-   * Get average latency (for display purposes)
-   */
-  public getLatency(): number {
-    if (this.role === 'guest' && this.client) {
-      return this.client.getAverageLatency();
-    }
-    return 0;
+  public sendGameOver(winner: 1 | 2, scores: { p1: number; p2: number }): void {
+    this.server?.sendCtrl({ t: 'gameover', winner, scores });
   }
 
-  /**
-   * Disconnect and cleanup
-   */
-  public disconnect(): void {
+  /** Host: begin a new match (fresh seed) and tell the guest. */
+  public startMatch(settings: object): void {
+    if (!this.server) return;
+    const cfg = this.server.startMatch(settings);
+    this.wantRematch = this.peerWantsRematch = false;
+    this.callbacks.onStart?.(cfg);
+  }
+
+  /** Either side clicked Rematch. The host starts the match once both have asked. */
+  public requestRematch(settings: object): void {
+    this.wantRematch = true;
     if (this.server) {
-      this.server.destroy();
-      this.server = null;
-    }
-
-    if (this.client) {
-      this.client.destroy();
-      this.client = null;
+      this.hostSettings = settings;
+      if (this.peerWantsRematch) this.startMatch(settings);
+      else this.server.sendCtrl({ t: 'rematch' });
+    } else {
+      this.client?.sendCtrl({ t: 'rematch' });
     }
   }
 
-  /**
-   * Check if connected
-   */
+  public getRtt(): number {
+    return (this.server ?? this.client)?.getRtt() ?? 0;
+  }
+
+  public disconnect(): void {
+    this.server?.destroy();
+    this.client?.destroy();
+    this.server = this.client = null;
+  }
+
   public isConnected(): boolean {
-    if (this.role === 'host') {
-      return this.server !== null;
-    } else {
-      return this.client !== null && this.client.isConnected();
-    }
+    return this.role === 'host' ? this.server !== null : !!this.client?.isConnected();
   }
 }
 
-// Singleton instance for LAN network manager
-let lanNetworkManagerInstance: LANNetworkManager | null = null;
+// Singleton instance for the current online match
+let instance: LANNetworkManager | null = null;
 
 export function createLANNetworkManager(
   role: LANRole,
   serverOrClient: LocalMultiplayerServer | LocalMultiplayerClient
 ): LANNetworkManager {
-  // Clean up existing instance
-  if (lanNetworkManagerInstance) {
-    lanNetworkManagerInstance.disconnect();
-  }
-
-  lanNetworkManagerInstance = new LANNetworkManager(role, serverOrClient);
-  return lanNetworkManagerInstance;
-}
-
-export function getLANNetworkManager(): LANNetworkManager | null {
-  return lanNetworkManagerInstance;
+  instance?.disconnect();
+  instance = new LANNetworkManager(role, serverOrClient);
+  return instance;
 }
 
 export function destroyLANNetworkManager(): void {
-  if (lanNetworkManagerInstance) {
-    lanNetworkManagerInstance.disconnect();
-    lanNetworkManagerInstance = null;
-  }
+  instance?.disconnect();
+  instance = null;
 }

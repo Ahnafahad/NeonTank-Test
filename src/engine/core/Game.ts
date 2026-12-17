@@ -14,6 +14,9 @@ import { GameRulesSystem } from '../systems/GameRulesSystem';
 import { RenderSystem } from '../systems/RenderSystem';
 import { EntitySystem } from '../systems/EntitySystem';
 import type { GameStateSnapshot, SerializedTank } from '@/lib/socket/events';
+import type { LANNetworkManager } from '../multiplayer/LANNetworkManager';
+import { mulberry32 } from '../utils/seededRandom';
+import { encodeSnapshot, type NetBullet, type NetInput, type NetSnapshot, type NetTank } from '../multiplayer/netcodec';
 
 export type GameMode = 'local' | 'ai' | 'online' | 'lan';
 export type GameState = 'menu' | 'playing' | 'paused' | 'gameover';
@@ -107,7 +110,7 @@ export class Game {
   private inputManager: InputManager;
   private tankAI: TankAI | null = null;
   private networkManager: NetworkManager | null = null;
-  private lanNetworkManager: any | null = null; // LANNetworkManager - avoiding circular import
+  private lanNetworkManager: LANNetworkManager | null = null;
   private assignedTankId: number | null = null;
   private gameRulesSystem!: GameRulesSystem;
   private renderSystem: RenderSystem;
@@ -138,9 +141,35 @@ export class Game {
   private suddenDeathInset: number = 0;
   private roundWinner: number | null = null;
 
-  // Animation frame
+  // Animation frame + fixed-timestep simulation (60 ticks/s regardless of display refresh)
   private animationFrameId: number | null = null;
   private lastFrameTime: number = 0;
+  private accumulator = 0;
+  private static readonly TICK_MS = 1000 / 60;
+  private static readonly MAX_STEPS = 5; // cap catch-up ticks per frame (no spiral of death)
+  private simTimeMs = 0; // simulated clock: advances exactly TICK_MS per tick
+  private simTicks = 0;
+  private rng: () => number;
+  private nextNetId = 1;
+  private lastWinner: 1 | 2 | null = null;
+
+  // P2P host: guest input queue (one consumed per tick)
+  private guestQueue: { seq: number; input: NetInput }[] = [];
+  private guestLast: NetInput = { mx: 0, my: 0, shoot: false, charge: 0 };
+  private guestRecvSeq = 0; // newest seq received (u16)
+  private guestAckSeq = 0; // last seq consumed by the sim (u16)
+
+  // P2P guest: prediction, reconciliation, interpolation
+  private inputSeq = 0;
+  private ackSeq = 0;
+  private pendingInputs: { seq: number; input: NetInput }[] = [];
+  private recentInputs: NetInput[] = [];
+  private snapBuf: { t: number; s: NetSnapshot }[] = [];
+  private renderOffset = { x: 0, y: 0 }; // visual smoothing of reconciliation corrections
+  private netBullets = new Map<number, Bullet>();
+  private netPowerups = new Map<number, PowerUp>();
+  private static readonly INTERP_DELAY_MS = 100;
+  private static readonly SENTINEL_TIMER = 99999; // "effect active" for snapshot-driven flags
 
   // Client-side prediction & reconciliation
   private predictionHistory: PredictedState[] = [];
@@ -166,7 +195,8 @@ export class Game {
     mode: GameMode = 'local',
     settings?: Partial<GameSettings>,
     networkManager?: NetworkManager,
-    lanNetworkManager?: any // LANNetworkManager - avoiding circular import
+    lanNetworkManager?: LANNetworkManager,
+    seed?: number // shared match seed (P2P): same value on host and guest
   ) {
     this.canvas = canvas;
     const ctx = canvas.getContext('2d');
@@ -174,14 +204,10 @@ export class Game {
     this.ctx = ctx;
 
     this.mode = mode;
+    this.rng = mulberry32(seed ?? (Math.random() * 0x100000000) >>> 0);
     this.renderSystem = new RenderSystem();
     this.entitySystem = new EntitySystem();
     this.inputManager = new InputManager();
-
-    // Set interpolation delay based on mode
-    if (this.mode === 'lan') {
-      this.interpolationDelay = 0; // Zero interpolation for LAN (instant state application)
-    }
 
     // Default settings (all features enabled)
     this.settings = {
@@ -241,16 +267,21 @@ export class Game {
       this.lanNetworkManager = lanNetworkManager;
       this.assignedTankId = lanNetworkManager.getAssignedTankId();
       this.setupLANCallbacks();
-      console.log('[Game] LAN mode initialized, role:', lanNetworkManager.isHost() ? 'host' : 'guest', 'tankId:', this.assignedTankId);
     }
 
     this.initGame();
+
+    if (typeof window !== 'undefined' && process.env.NODE_ENV !== 'production') {
+      (window as unknown as { __game?: Game }).__game = this;
+    }
   }
 
   private initGame(): void {
-    // Set canvas size
-    this.canvas.width = Constants.GAME_WIDTH;
-    this.canvas.height = Constants.GAME_HEIGHT;
+    // Preserve externally managed backing size, or default to world dimensions
+    if (!this.canvas.width || !this.canvas.height) {
+      this.canvas.width = Constants.GAME_WIDTH;
+      this.canvas.height = Constants.GAME_HEIGHT;
+    }
 
     // Create map
     this.createMap();
@@ -295,6 +326,11 @@ export class Game {
       p2Controls = arrowControls;
     }
 
+    // P2P guest drives its own (blue) tank with WASD + Space on its own machine
+    if (this.mode === 'lan' && this.lanNetworkManager && !this.lanNetworkManager.isHost()) {
+      p2Controls = wasdControls;
+    }
+
     this.p1 = new Tank(1, 100, 350, Constants.PLAYER1_COLOR, p1Controls);
     this.p2 = new Tank(2, 900, 350, Constants.PLAYER2_COLOR, p2Controls);
 
@@ -307,12 +343,11 @@ export class Game {
     this.suddenDeathActive = false;
     this.suddenDeathInset = 0;
 
-    // Initialize game rules system
-    this.gameRulesSystem = new GameRulesSystem(this.gameStartTime);
+    // Initialize game rules system (driven by the simulated clock, not the wall clock)
+    this.gameRulesSystem = new GameRulesSystem(0, () => this.simTimeMs);
   }
 
   private createMap(): void {
-    console.log('[Game] createMap() called, mode:', this.mode);
     this.walls = [];
     this.crates = [];
     this.hazards = [];
@@ -321,11 +356,11 @@ export class Game {
     // Client receives map data from server, don't create local copies with mismatched IDs
     // LAN mode works differently - host creates map locally, guest receives state from host
     if (this.mode === 'online') {
-      console.log('[Game] Online mode - skipping local map creation, waiting for server data');
       return; // Server will send all entities with their IDs
     }
 
-    // Static Walls (local/AI modes only)
+    // Static layout: identical on host and guest (the shared seed drives host-side randomness)
+    // Static Walls
     this.walls.push(new Wall(450, 300, 100, 100)); // Center
 
     this.walls.push(new Wall(150, 100, 50, 150));
@@ -353,8 +388,9 @@ export class Game {
   private spawnPowerUp(): void {
     if (!this.settings.powerUps || this.powerups.length >= Constants.POWERUP_MAX_COUNT) return;
 
-    const powerup = this.entitySystem.spawnPowerUp(this.walls, this.crates, this.hazards);
+    const powerup = this.entitySystem.spawnPowerUp(this.walls, this.crates, this.hazards, this.rng);
     if (powerup) {
+      powerup.netId = this.nextNetId++ & 0xffff;
       this.powerups.push(powerup);
     }
   }
@@ -380,7 +416,6 @@ export class Game {
           p1: scores.p1,
           p2: scores.p2
         };
-        console.log(`[Game] Round ${round} over, winner: ${winner}, scores: p1=${this.scores.p1}, p2=${this.scores.p2}`);
       },
       onRoundStart: (roundNumber) => {
         this.roundWinner = null;
@@ -388,110 +423,268 @@ export class Game {
     });
   }
 
-  // Store guest input as synthesized keys object for next update
-  private guestInputKeys: { [key: string]: boolean } = {};
+  // ---------------------------------------------------------------------------------
+  // P2P (mode 'lan'): host-authoritative. Host simulates everything and sends 30 Hz
+  // snapshots; guest sends inputs, predicts its own tank, interpolates the rest.
+  // ---------------------------------------------------------------------------------
 
   private setupLANCallbacks(): void {
-    if (!this.lanNetworkManager) return;
+    const net = this.lanNetworkManager;
+    if (!net) return;
 
-    const isHost = this.lanNetworkManager.isHost();
-
-    if (isHost) {
-      // Host: Receive input from guest and convert to keys object
-      this.lanNetworkManager.setCallbacks({
-        onInput: (guestId: string, input: any) => {
-          console.log('[Game/Host] Received guest input:', input);
-          // Convert guest movement input to synthesized keys object
-          const guestTank = this.p2;
-          if (guestTank && input) {
-            // Create synthesized keys object based on guest tank's controls
-            this.guestInputKeys = {};
-
-            if (input.movement) {
-              // Map movement vector to directional keys
-              // Guest tank (p2) uses arrow keys by default
-              const controls = guestTank.controls;
-
-              // Horizontal movement (use 0.5 threshold to handle joystick input)
-              if (input.movement.x > 0.5) {
-                this.guestInputKeys[controls.right] = true;
-              } else if (input.movement.x < -0.5) {
-                this.guestInputKeys[controls.left] = true;
-              }
-
-              // Vertical movement
-              if (input.movement.y < -0.5) {
-                this.guestInputKeys[controls.up] = true;
-              } else if (input.movement.y > 0.5) {
-                this.guestInputKeys[controls.down] = true;
-              }
-            }
-
-            // Shoot input
-            if (input.shoot) {
-              this.guestInputKeys[guestTank.controls.shoot] = true;
-              // Directly apply charge level for charging system
-              if (this.settings.charging && input.chargeLevel !== undefined) {
-                guestTank.chargeLevel = input.chargeLevel;
-                guestTank.isCharging = input.chargeLevel > 0;
-              }
-            }
-            console.log('[Game/Host] Synthesized guest keys:', this.guestInputKeys);
-          }
-        }
-      });
+    if (net.isHost()) {
+      net.setCallbacks({ onInputs: (latestSeq, inputs) => this.onGuestInputs(latestSeq, inputs) });
     } else {
-      // Guest: Receive game state from host and apply it
-      this.lanNetworkManager.setCallbacks({
-        onStateUpdate: (state: any) => {
-          console.log('[Game/Guest] Received state from host:', state);
-          this.applyLANState(state);
-        }
+      net.setCallbacks({
+        onSnapshot: (s) => this.onSnapshot(s),
+        onGameOver: (winner, scores) => {
+          this.scores = { p1: scores.p1, p2: scores.p2 };
+          this.lastWinner = winner;
+          this.state = 'gameover';
+          if (this.animationFrameId) cancelAnimationFrame(this.animationFrameId);
+        },
       });
     }
   }
 
-  private applyLANState(state: any): void {
-    if (!state) return;
+  private onGuestInputs(latestSeq: number, inputs: NetInput[]): void {
+    const n = inputs.length;
+    for (let i = 0; i < n; i++) {
+      const seq = (latestSeq - (n - 1 - i)) & 0xffff;
+      const ahead = (seq - this.guestRecvSeq) & 0xffff;
+      if (ahead === 0 || ahead >= 0x8000) continue; // duplicate or older than what we have
+      this.guestRecvSeq = seq;
+      this.guestQueue.push({ seq, input: inputs[i] });
+    }
+  }
 
-    // Apply tank states
-    if (state.tanks && state.tanks.length >= 2) {
-      // Update tank 1 (host)
-      if (this.p1 && state.tanks[0]) {
-        this.p1.pos.x = state.tanks[0].position.x;
-        this.p1.pos.y = state.tanks[0].position.y;
-        this.p1.angle = state.tanks[0].rotation;
-        this.p1.health = state.tanks[0].health;
-      }
+  /** Host: the guest input to use this tick (one queued input per tick). */
+  private nextGuestKeys(): Record<string, boolean> {
+    while (this.guestQueue.length > 6) this.guestQueue.shift(); // keep input latency bounded
+    const next = this.guestQueue.shift();
+    if (next) {
+      this.guestLast = next.input; // queue empty -> repeat the last input
+      this.guestAckSeq = next.seq;
+    }
+    const { mx, my, shoot } = this.guestLast;
+    const c = this.p2.controls;
+    const keys: Record<string, boolean> = {};
+    if (mx > 0.5) keys[c.right] = true;
+    else if (mx < -0.5) keys[c.left] = true;
+    if (my > 0.5) keys[c.down] = true;
+    else if (my < -0.5) keys[c.up] = true;
+    if (shoot) keys[c.shoot] = true;
+    return keys;
+  }
 
-      // Update tank 2 (guest - that's us)
-      if (this.p2 && state.tanks[1]) {
-        this.p2.pos.x = state.tanks[1].position.x;
-        this.p2.pos.y = state.tanks[1].position.y;
-        this.p2.angle = state.tanks[1].rotation;
-        this.p2.health = state.tanks[1].health;
+  private pushBullets(list: Bullet[]): void {
+    for (const b of list) b.netId = this.nextNetId++ & 0xffff;
+    this.bullets.push(...list);
+  }
+
+  private static readonly POWERUP_TYPES: PowerUpType[] = ['HEALTH', 'SPEED', 'SHOTGUN', 'LASER', 'SHIELD'];
+
+  private toNetTank(t: Tank): NetTank {
+    return {
+      x: t.pos.x, y: t.pos.y, rot: t.angle, vx: 0, vy: 0,
+      health: t.health, ammo: t.ammo,
+      charge: Math.min(1, t.chargeLevel / t.chargeThreshold),
+      alive: !t.dead, shield: t.shieldTimer > 0, speed: t.speedTimer > 0,
+      rapid: t.weaponTimer > 0, reloading: t.isReloading,
+    };
+  }
+
+  /** Host: broadcast the authoritative state. `timeLeft` carries elapsed match seconds. */
+  private sendSnapshot(): void {
+    const bullets: NetBullet[] = this.bullets.map((b) => ({
+      id: b.netId, x: b.pos.x, y: b.pos.y, vx: b.vel.x, vy: b.vel.y, owner: b.ownerId - 1,
+    }));
+    const snap: NetSnapshot = {
+      tick: this.simTicks,
+      ack: this.guestAckSeq,
+      score1: this.scores.p1,
+      score2: this.scores.p2,
+      timeLeft: this.simTimeMs / 1000,
+      tanks: [this.toNetTank(this.p1), this.toNetTank(this.p2)],
+      bullets,
+      powerups: this.powerups.map((p) => ({
+        id: p.netId, type: Game.POWERUP_TYPES.indexOf(p.type), x: p.pos.x, y: p.pos.y,
+      })),
+      crates: this.crates.map((c, index) => ({ index, hp: c.active ? c.health : 0 })),
+    };
+    this.lanNetworkManager?.sendSnapshot(encodeSnapshot(snap));
+  }
+
+  private applyNetTank(tank: Tank, nt: NetTank, ownPose: boolean): void {
+    const wasDead = tank.dead;
+    tank.health = nt.health;
+    tank.dead = !nt.alive;
+    tank.ammo = nt.ammo;
+    tank.chargeLevel = nt.charge * tank.chargeThreshold;
+    tank.isCharging = nt.charge > 0;
+    tank.shieldTimer = nt.shield ? Game.SENTINEL_TIMER : 0;
+    tank.speedTimer = nt.speed ? Game.SENTINEL_TIMER : 0;
+    tank.weaponTimer = nt.rapid ? Game.SENTINEL_TIMER : 0;
+    tank.currentWeapon = nt.rapid ? 'SHOTGUN' : 'NORMAL'; // snapshot has no weapon type
+    if (nt.reloading && !tank.isReloading) tank.reloadTimer = tank.reloadDuration;
+    tank.isReloading = nt.reloading;
+    if (ownPose) {
+      tank.pos.x = nt.x;
+      tank.pos.y = nt.y;
+      tank.angle = nt.rot;
+    }
+    if (!wasDead && tank.dead) this.createExplosion(nt.x, nt.y, tank.color, 50);
+  }
+
+  /** Guest: same movement step the host uses (no shooting; the host spawns bullets). */
+  private predictMove(input: NetInput): void {
+    const mx = input.mx > 0.5 ? 1 : input.mx < -0.5 ? -1 : 0;
+    const my = input.my > 0.5 ? 1 : input.my < -0.5 ? -1 : 0;
+    this.p2.applyMovement(mx, my, this.walls, this.crates, this.p1);
+  }
+
+  /** Guest: a snapshot arrived. Reconcile own tank, buffer the rest for interpolation. */
+  private onSnapshot(s: NetSnapshot): void {
+    if (this.state !== 'playing') return;
+    const last = this.snapBuf[this.snapBuf.length - 1];
+    if (last && ((s.tick - last.s.tick) | 0) <= 0) return; // stale or duplicate (unordered channel)
+
+    this.snapBuf.push({ t: performance.now(), s });
+    if (this.snapBuf.length > 20) this.snapBuf.shift();
+
+    // Unwrap the u16 ack into our monotonically increasing seq space
+    const d = (s.ack - (this.ackSeq & 0xffff)) & 0xffff;
+    if (d < 0x8000) this.ackSeq += d;
+
+    // Reconcile: authoritative pose, then replay inputs the host hasn't consumed yet
+    const me = this.p2;
+    const shownX = me.pos.x + this.renderOffset.x;
+    const shownY = me.pos.y + this.renderOffset.y;
+    this.applyNetTank(me, s.tanks[1], true);
+    while (this.pendingInputs.length && this.pendingInputs[0].seq <= this.ackSeq) this.pendingInputs.shift();
+    if (!me.dead) for (const p of this.pendingInputs) this.predictMove(p.input);
+    this.renderOffset.x = shownX - me.pos.x;
+    this.renderOffset.y = shownY - me.pos.y;
+    if (Math.hypot(this.renderOffset.x, this.renderOffset.y) > 120) this.renderOffset = { x: 0, y: 0 };
+
+    this.applyNetTank(this.p1, s.tanks[0], false);
+    this.scores = { p1: s.score1, p2: s.score2 };
+    this.simTimeMs = s.timeLeft * 1000;
+    for (const c of s.crates) {
+      const crate = this.crates[c.index];
+      if (crate) {
+        crate.health = c.hp;
+        crate.active = c.hp > 0;
       }
     }
+  }
 
-    // Apply bullet states
-    if (state.bullets) {
-      // Simply replace bullets array with received state
-      // Host is authoritative for all bullets
-      this.bullets = state.bullets.map((bulletData: any) => {
-        const angle = Math.atan2(bulletData.velocity.y, bulletData.velocity.x);
-        const bullet = new Bullet(
-          bulletData.position.x,
-          bulletData.position.y,
-          angle,
-          parseInt(bulletData.ownerId) === 1 ? Constants.PLAYER1_COLOR : Constants.PLAYER2_COLOR,
-          parseInt(bulletData.ownerId),
-          'NORMAL'
+  /** Guest: draw remote tank, bullets and power-ups ~100 ms in the past, between snapshots. */
+  private interpolateWorld(now: number): void {
+    const buf = this.snapBuf;
+    const n = buf.length;
+    if (!n) return;
+    const rt = now - Game.INTERP_DELAY_MS;
+    let a = buf[0];
+    let b = buf[0];
+    if (rt >= buf[n - 1].t) {
+      a = b = buf[n - 1];
+    } else if (rt > buf[0].t) {
+      for (let i = 0; i < n - 1; i++) {
+        if (buf[i + 1].t >= rt) {
+          a = buf[i];
+          b = buf[i + 1];
+          break;
+        }
+      }
+    }
+    const k = a === b || b.t <= a.t ? 1 : (rt - a.t) / (b.t - a.t);
+
+    const ra = a.s.tanks[0];
+    const rb = b.s.tanks[0];
+    this.p1.pos.x = this.lerp(ra.x, rb.x, k);
+    this.p1.pos.y = this.lerp(ra.y, rb.y, k);
+    this.p1.angle = this.lerpAngle(ra.rot, rb.rot, k);
+
+    const before = new Map(a.s.bullets.map((x) => [x.id, x]));
+    const seen = new Set<number>();
+    const bullets: Bullet[] = [];
+    for (const nb of b.s.bullets) {
+      const pa = before.get(nb.id);
+      const x = pa ? this.lerp(pa.x, nb.x, k) : nb.x;
+      const y = pa ? this.lerp(pa.y, nb.y, k) : nb.y;
+      let bullet = this.netBullets.get(nb.id);
+      if (!bullet) {
+        const speed = Math.hypot(nb.vx, nb.vy); // bullet type is implied by its speed
+        const type = speed >= Constants.LASER_SPEED - 0.5 ? 'LASER' : speed >= Constants.CHARGE_BULLET_SPEED - 0.5 ? 'CHARGE' : 'NORMAL';
+        bullet = new Bullet(
+          x, y, Math.atan2(nb.vy, nb.vx),
+          nb.owner === 0 ? Constants.PLAYER1_COLOR : Constants.PLAYER2_COLOR,
+          nb.owner + 1, type
         );
-        bullet.id = bulletData.id;
-        bullet.vel.x = bulletData.velocity.x;
-        bullet.vel.y = bulletData.velocity.y;
-        return bullet;
-      });
+        this.netBullets.set(nb.id, bullet);
+      }
+      bullet.pos.x = x;
+      bullet.pos.y = y;
+      seen.add(nb.id);
+      bullets.push(bullet);
+    }
+    for (const [id, bullet] of this.netBullets) {
+      if (!seen.has(id)) {
+        this.createExplosion(bullet.pos.x, bullet.pos.y, bullet.color, 5);
+        this.netBullets.delete(id);
+      }
+    }
+    this.bullets = bullets;
+
+    const powerups: PowerUp[] = [];
+    const livePu = new Set<number>();
+    for (const np of b.s.powerups) {
+      let pu = this.netPowerups.get(np.id);
+      if (!pu) {
+        pu = new PowerUp(np.x, np.y, Game.POWERUP_TYPES[np.type] ?? 'HEALTH', `net-${np.id}`);
+        this.netPowerups.set(np.id, pu);
+      }
+      livePu.add(np.id);
+      powerups.push(pu);
+    }
+    for (const id of this.netPowerups.keys()) if (!livePu.has(id)) this.netPowerups.delete(id);
+    this.powerups = powerups;
+  }
+
+  private updateGuest(keys: Record<string, boolean>): void {
+    const c = this.p2.controls;
+    const input: NetInput = {
+      mx: (keys[c.right] ? 1 : 0) - (keys[c.left] ? 1 : 0),
+      my: (keys[c.down] ? 1 : 0) - (keys[c.up] ? 1 : 0),
+      shoot: !!keys[c.shoot],
+      charge: 0,
+    };
+    const seq = ++this.inputSeq;
+    this.pendingInputs.push({ seq, input });
+    if (this.pendingInputs.length > 120) this.pendingInputs.shift();
+    this.recentInputs.push(input);
+    if (this.recentInputs.length > 4) this.recentInputs.shift();
+    this.lanNetworkManager?.sendInputs(seq & 0xffff, this.recentInputs);
+
+    if (!this.p2.dead) this.predictMove(input);
+
+    // Reconciliation corrections fade out over ~100 ms instead of snapping
+    this.renderOffset.x *= 0.85;
+    this.renderOffset.y *= 0.85;
+    if (Math.abs(this.renderOffset.x) < 0.01 && Math.abs(this.renderOffset.y) < 0.01) this.renderOffset = { x: 0, y: 0 };
+
+    // Reload bar runs locally between snapshots
+    for (const t of [this.p1, this.p2]) if (t.isReloading && t.reloadTimer > 0) t.reloadTimer--;
+
+    const sd = this.gameRulesSystem.updateSuddenDeath(this.settings, this.settings.gameSpeed);
+    this.suddenDeathActive = sd.active;
+    this.suddenDeathInset = sd.inset;
+
+    for (const p of this.powerups) p.update();
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      this.particles[i].update();
+      if (this.particles[i].isDead()) this.particles.splice(i, 1);
     }
   }
 
@@ -539,9 +732,6 @@ export class Game {
   }
 
   private applyNonPlayerGameState(state: GameStateSnapshot): void {
-    // Debug: Check crates array status at function entry
-    console.log(`[Game] applyNonPlayerGameState START: this.crates.length = ${this.crates.length}, crates = [${this.crates.map(c => c.id).join(', ')}]`);
-
     // Merge delta state with last full state
     const mergedState = this.mergeDeltaState(state, this.lastServerState);
 
@@ -663,10 +853,7 @@ export class Game {
     const existingCrates = new Map<string, Wall>();
     this.crates.forEach(c => existingCrates.set(c.id, c));
 
-    console.log(`[Game] mergedState.walls count: ${mergedState.walls.length}, destructible: ${mergedState.walls.filter(w => w.destructible).length}`);
-
     const updatedCrates: Wall[] = [];
-    let newCratesCreated = 0;
     for (const wallData of mergedState.walls) {
       if (wallData.destructible && wallData.active) {
         let crate = existingCrates.get(wallData.id);
@@ -678,8 +865,6 @@ export class Game {
           }
         } else {
           // Create new crate with server's ID
-          newCratesCreated++;
-          console.log(`[Game] Creating NEW crate with ID: ${wallData.id} at (${wallData.x}, ${wallData.y})`);
           crate = new Wall(wallData.x, wallData.y, wallData.w, wallData.h, true, wallData.id);
           if (wallData.health !== undefined) {
             crate.health = wallData.health;
@@ -689,16 +874,7 @@ export class Game {
       }
     }
 
-    if (newCratesCreated > 0) {
-      console.warn(`[Game] ⚠️ Created ${newCratesCreated} NEW crates this frame (should only happen once!)`);
-      console.log(`[Game] Existing crates IDs: ${Array.from(existingCrates.keys()).join(', ')}`);
-      console.log(`[Game] Server crate IDs: ${mergedState.walls.filter(w => w.destructible).map(w => w.id).join(', ')}`);
-    }
-
     this.crates = updatedCrates;
-
-    // Debug: Check crates array status at function exit
-    console.log(`[Game] applyNonPlayerGameState END: this.crates.length = ${this.crates.length}, crates = [${this.crates.map(c => c.id).join(', ')}]`);
 
     // Apply scores - create new object to ensure React detects change
     if (mergedState.scores) {
@@ -707,10 +883,6 @@ export class Game {
         p1: mergedState.scores.p1,
         p2: mergedState.scores.p2
       };
-      // Only log when scores actually change
-      if (this.scores.p1 > 0 || this.scores.p2 > 0) {
-        console.log(`[Game] Updated scores from server: p1=${this.scores.p1}, p2=${this.scores.p2}`);
-      }
     }
 
     // Apply sudden death state
@@ -1110,6 +1282,8 @@ export class Game {
   private update(deltaMultiplier: number = 1.0): void {
     if (this.state !== 'playing') return;
 
+    this.simTicks++;
+    this.simTimeMs += Game.TICK_MS;
     const keys = this.inputManager.getKeyboardState();
 
     // Handle online mode with client-side prediction
@@ -1188,89 +1362,9 @@ export class Game {
       return;
     }
 
-    // Handle LAN mode
-    if (this.mode === 'lan' && this.lanNetworkManager && this.assignedTankId) {
-      const isHost = this.lanNetworkManager.isHost();
-      const localTank = this.assignedTankId === 1 ? this.p1 : this.p2;
-      const controls = localTank.controls;
-
-      if (isHost) {
-        // HOST: Run full game logic locally and broadcast state
-        const p1Bullets = this.p1.update(
-          keys,
-          this.walls,
-          this.crates,
-          this.hazards,
-          this.p2,
-          this.suddenDeathActive,
-          this.suddenDeathInset,
-          this.settings,
-          deltaMultiplier
-        );
-
-        const p2Bullets = this.p2.update(
-          this.guestInputKeys, // P2 input comes from guest via callbacks
-          this.walls,
-          this.crates,
-          this.hazards,
-          this.p1,
-          this.suddenDeathActive,
-          this.suddenDeathInset,
-          this.settings,
-          deltaMultiplier
-        );
-
-        this.bullets.push(...p1Bullets, ...p2Bullets);
-
-        // Update bullets
-        for (let i = this.bullets.length - 1; i >= 0; i--) {
-          const b = this.bullets[i];
-          b.update(this.walls, this.crates);
-
-          if (!b.active) {
-            this.createExplosion(b.pos.x, b.pos.y, b.color, 5);
-            this.bullets.splice(i, 1);
-          }
-        }
-
-        // Broadcast game state to guest
-        this.lanNetworkManager.broadcastGameState([this.p1, this.p2], this.bullets);
-
-        // Update particles and other entities
-        for (let i = this.particles.length - 1; i >= 0; i--) {
-          this.particles[i].update();
-          if (this.particles[i].isDead()) {
-            this.particles.splice(i, 1);
-          }
-        }
-
-        // Update powerups
-        for (let i = this.powerups.length - 1; i >= 0; i--) {
-          this.powerups[i].update();
-        }
-      } else {
-        // GUEST: Send input to host, receive state via callbacks
-        const movement = {
-          x: (keys[controls.right] ? 1 : 0) - (keys[controls.left] ? 1 : 0),
-          y: (keys[controls.down] ? 1 : 0) - (keys[controls.up] ? 1 : 0),
-        };
-
-        const shoot = keys[controls.shoot] || false;
-        const chargeLevel = localTank.chargeLevel || 0;
-
-        // Send input to host
-        this.lanNetworkManager.sendInput(movement, shoot, chargeLevel);
-
-        // Guest only renders - state updates come from host via applyLANState()
-        // Update particles locally for smooth visuals
-        for (let i = this.particles.length - 1; i >= 0; i--) {
-          this.particles[i].update();
-          if (this.particles[i].isDead()) {
-            this.particles.splice(i, 1);
-          }
-        }
-      }
-
+    // P2P guest: predict own tank, render the host's world; the host runs the real sim
+    if (this.mode === 'lan' && this.lanNetworkManager && !this.lanNetworkManager.isHost()) {
+      this.updateGuest(keys);
       return;
     }
 
@@ -1303,7 +1397,7 @@ export class Game {
       this.settings,
       deltaMultiplier
     );
-    this.bullets.push(...p1Bullets);
+    this.pushBullets(p1Bullets);
 
     // Get P2 input (AI or keyboard)
     if (this.mode === 'ai' && this.tankAI) {
@@ -1328,6 +1422,9 @@ export class Game {
         ...keys,
         ...this.tankAI.getVirtualKeyState(aiInput, this.p2.controls),
       };
+    } else if (this.mode === 'lan') {
+      // P2P host: P2 is the remote guest
+      p2Keys = this.nextGuestKeys();
     }
 
     const p2Bullets = this.p2.update(
@@ -1341,7 +1438,27 @@ export class Game {
       this.settings,
       deltaMultiplier
     );
-    this.bullets.push(...p2Bullets);
+    this.pushBullets(p2Bullets);
+
+    this.stepWorld(deltaMultiplier);
+
+    // P2P host: 30 Hz snapshots (every 2nd tick)
+    if (this.mode === 'lan' && this.state === 'playing' && this.simTicks % 2 === 0) this.sendSnapshot();
+  }
+
+  /** Shared world step (rules, power-ups, bullets, particles) after the tanks have moved. */
+  private stepWorld(deltaMultiplier: number): void {
+    // Check deaths from hazards or sudden death during tank update
+    if (this.p1.dead) {
+      this.createExplosion(this.p1.pos.x, this.p1.pos.y, this.p1.color, 50);
+      this.endGame(2);
+      return;
+    }
+    if (this.p2.dead) {
+      this.createExplosion(this.p2.pos.x, this.p2.pos.y, this.p2.color, 50);
+      this.endGame(1);
+      return;
+    }
 
     // Timer & Sudden Death - delegate to GameRulesSystem
     const suddenDeathState = this.gameRulesSystem.updateSuddenDeath(this.settings, deltaMultiplier);
@@ -1359,14 +1476,15 @@ export class Game {
 
       if (timeLimitWinner !== null) {
         this.endGame(timeLimitWinner);
+        return;
       }
     }
 
     // PowerUp Spawner - use settings.powerupSpawnRate (in seconds)
     const powerupSpawnInterval = this.settings.powerupSpawnRate * 1000;
-    if (Date.now() - this.lastPowerUpTime > powerupSpawnInterval) {
+    if (this.simTimeMs - this.lastPowerUpTime > powerupSpawnInterval) {
       this.spawnPowerUp();
-      this.lastPowerUpTime = Date.now();
+      this.lastPowerUpTime = this.simTimeMs;
     }
 
     // Update power-ups
@@ -1444,37 +1562,103 @@ export class Game {
     }
   }
 
+  /** React may remount the <canvas> (mobile layout / rotation); keep drawing to the live one. */
+  public setCanvas(canvas: HTMLCanvasElement): void {
+    if (canvas === this.canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    this.canvas = canvas;
+    this.ctx = ctx;
+  }
+
+  public resize(
+    displayWidth: number,
+    displayHeight: number,
+    dpr: number = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+  ): void {
+    const cappedDpr = Math.min(Math.max(dpr, 1), 2);
+    const backingWidth = Math.max(1, Math.round(displayWidth * cappedDpr));
+    const backingHeight = Math.max(1, Math.round(displayHeight * cappedDpr));
+    if (this.canvas.width !== backingWidth) {
+      this.canvas.width = backingWidth;
+    }
+    if (this.canvas.height !== backingHeight) {
+      this.canvas.height = backingHeight;
+    }
+    if (this.state === 'playing' || this.state === 'paused') {
+      this.draw();
+    }
+  }
+
   private draw(): void {
-    // Delegate to RenderSystem
-    this.renderSystem.render(
-      this.ctx,
-      {
-        tanks: [this.p1, this.p2],
-        bullets: this.bullets,
-        powerups: this.powerups,
-        walls: this.walls,
-        crates: this.crates,
-        hazards: this.hazards,
-        particles: this.particles
-      },
-      {
-        active: this.suddenDeathActive,
-        inset: this.suddenDeathInset
-      },
-      this.roundWinner,
-      this.scores
-    );
+    // P2P guest: interpolate remote entities at render time and shift predicted tank by decaying offset
+    const isGuest = this.mode === 'lan' && !!this.lanNetworkManager && !this.lanNetworkManager.isHost();
+    if (isGuest) {
+      this.interpolateWorld(performance.now());
+    }
+    const o = this.renderOffset;
+    const shifted = isGuest && (o.x !== 0 || o.y !== 0);
+    if (shifted) {
+      this.p2.pos.x += o.x;
+      this.p2.pos.y += o.y;
+    }
+
+    const cw = this.canvas.width || Constants.GAME_WIDTH;
+    const ch = this.canvas.height || Constants.GAME_HEIGHT;
+    const scale = Math.min(cw / Constants.GAME_WIDTH, ch / Constants.GAME_HEIGHT);
+    const offsetX = (cw - Constants.GAME_WIDTH * scale) / 2;
+    const offsetY = (ch - Constants.GAME_HEIGHT * scale) / 2;
+
+    this.ctx.save();
+    this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+    this.ctx.fillStyle = Constants.BACKGROUND_COLOR;
+    this.ctx.fillRect(0, 0, cw, ch);
+    this.ctx.setTransform(scale, 0, 0, scale, offsetX, offsetY);
+
+    try {
+      // Delegate to RenderSystem
+      this.renderSystem.render(
+        this.ctx,
+        {
+          tanks: [this.p1, this.p2],
+          bullets: this.bullets,
+          powerups: this.powerups,
+          walls: this.walls,
+          crates: this.crates,
+          hazards: this.hazards,
+          particles: this.particles
+        },
+        {
+          active: this.suddenDeathActive,
+          inset: this.suddenDeathInset
+        },
+        this.roundWinner,
+        this.scores
+      );
+    } finally {
+      this.ctx.restore();
+      if (shifted) {
+        this.p2.pos.x -= o.x;
+        this.p2.pos.y -= o.y;
+      }
+    }
   }
 
   private gameLoop = (currentTime: number): void => {
-    // Calculate delta time (capped at 50ms to avoid huge jumps)
-    const rawDelta = this.lastFrameTime ? Math.min(currentTime - this.lastFrameTime, 50) : 16.67;
+    // Fixed-timestep simulation: N ticks of exactly 1/60 s per frame, then render once.
+    const frameMs = this.lastFrameTime ? Math.min(currentTime - this.lastFrameTime, 250) : Game.TICK_MS;
     this.lastFrameTime = currentTime;
+    this.accumulator += frameMs;
 
-    // Apply game speed multiplier (0.5-2.0 range)
-    const deltaMultiplier = this.settings.gameSpeed;
+    let steps = 0;
+    // 1 ms slack so a 60 Hz display (16.6 ms frames) doesn't skip a tick every few frames
+    while (this.accumulator >= Game.TICK_MS - 1 && steps < Game.MAX_STEPS && this.state === 'playing') {
+      this.update(this.settings.gameSpeed);
+      this.accumulator -= Game.TICK_MS;
+      steps++;
+    }
+    if (steps === Game.MAX_STEPS) this.accumulator = 0; // too far behind: drop the backlog
 
-    this.update(deltaMultiplier);
     this.draw();
 
     if (this.state === 'playing') {
@@ -1484,7 +1668,9 @@ export class Game {
 
   public start(): void {
     this.state = 'playing';
-    this.lastPowerUpTime = Date.now();
+    this.lastPowerUpTime = this.simTimeMs;
+    this.lastFrameTime = 0;
+    this.accumulator = 0;
     this.animationFrameId = requestAnimationFrame(this.gameLoop);
   }
 
@@ -1498,6 +1684,8 @@ export class Game {
   public resume(): void {
     if (this.state === 'paused') {
       this.state = 'playing';
+      this.lastFrameTime = 0;
+      this.accumulator = 0;
       this.animationFrameId = requestAnimationFrame(this.gameLoop);
     }
   }
@@ -1512,11 +1700,21 @@ export class Game {
     this.p2 = new Tank(2, 900, 350, Constants.PLAYER2_COLOR, this.p2.controls);
 
     this.gameStartTime = Date.now();
+    this.simTimeMs = 0;
+    this.simTicks = 0;
     this.suddenDeathActive = false;
     this.suddenDeathInset = 0;
+    this.lastWinner = null;
+    this.guestQueue = [];
+    this.pendingInputs = [];
+    this.recentInputs = [];
+    this.snapBuf = [];
+    this.renderOffset = { x: 0, y: 0 };
+    this.netBullets.clear();
+    this.netPowerups.clear();
 
     // Reset game rules system
-    this.gameRulesSystem.reset(this.gameStartTime);
+    this.gameRulesSystem.reset(0);
 
     this.start();
   }
@@ -1526,11 +1724,21 @@ export class Game {
 
     if (winnerId === 1) this.scores.p1++;
     else this.scores.p2++;
+    this.lastWinner = winnerId === 1 ? 1 : 2;
+
+    // P2P host tells the guest how the match ended
+    if (this.mode === 'lan' && this.lanNetworkManager?.isHost()) {
+      this.lanNetworkManager.sendGameOver(this.lastWinner, { p1: this.scores.p1, p2: this.scores.p2 });
+    }
 
     // Trigger game over callback (will be handled by React component)
     if (this.animationFrameId) {
       cancelAnimationFrame(this.animationFrameId);
     }
+  }
+
+  public getWinner(): 1 | 2 | null {
+    return this.lastWinner;
   }
 
   public getScores() {
@@ -1557,19 +1765,13 @@ export class Game {
     if (this.animationFrameId) {
       cancelAnimationFrame(this.animationFrameId);
     }
+    this.lanNetworkManager?.setCallbacks({ onInputs: undefined, onSnapshot: undefined, onGameOver: undefined });
     this.inputManager.destroy();
   }
 
   // Expose InputManager for mobile controls
   public getInputManager(): InputManager {
     return this.inputManager;
-  }
-
-  // LAN connection setup (placeholder for future integration)
-  public setLANConnection(isHost: boolean, server: any, client: any): void {
-    Logger.debug('[Game] LAN connection set:', { isHost, server, client });
-    // TODO: Integrate LAN server/client with game loop
-    // This will be implemented when we create LANNetworkManager
   }
 
   // AI difficulty control

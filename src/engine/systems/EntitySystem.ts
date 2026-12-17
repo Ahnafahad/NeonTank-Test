@@ -10,15 +10,16 @@ export class EntitySystem {
   public spawnPowerUp(
     walls: any[],
     crates: any[],
-    hazards: any[]
+    hazards: any[],
+    rng: () => number = Math.random
   ): PowerUp | null {
     const powerUpTypes: PowerUpType[] = ['HEALTH', 'SPEED', 'SHOTGUN', 'LASER', 'SHIELD'];
-    const type = powerUpTypes[Math.floor(Math.random() * powerUpTypes.length)];
+    const type = powerUpTypes[Math.floor(rng() * powerUpTypes.length)];
 
     // Try to find valid spawn location (max 10 attempts)
     for (let attempts = 0; attempts < 10; attempts++) {
-      const x = Math.random() * (Constants.GAME_WIDTH - 100) + 50;
-      const y = Math.random() * (Constants.GAME_HEIGHT - 100) + 50;
+      const x = rng() * (Constants.GAME_WIDTH - 100) + 50;
+      const y = rng() * (Constants.GAME_HEIGHT - 100) + 50;
 
       // Check if position is clear
       let valid = true;

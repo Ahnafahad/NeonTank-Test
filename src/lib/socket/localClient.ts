@@ -1,345 +1,228 @@
-import { Logger } from '@/lib/logging/Logger';
 import Peer, { DataConnection } from 'peerjs';
-import { LANMessage, LANGameState } from './localServer';
+import { readLagConfig, withLag } from '@/engine/multiplayer/lagSim';
+import type { MatchConfig } from '@/engine/multiplayer/matchConfig';
+import {
+  type CtrlMsg,
+  PEER_PREFIX,
+  PING_MS,
+  DEAD_AFTER_MS,
+  attachRtcLogging,
+  rtcConfig,
+  toArrayBuffer,
+} from './localServer';
+import { clearNetlog, netlog } from './netlog';
 
 export class LocalMultiplayerClient {
   private peer: Peer | null = null;
-  private connection: DataConnection | null = null;
-  private roomCode: string = '';
-  private hostId: string = '';
-  private onStateReceived?: (state: LANGameState) => void;
+  private ctrl: DataConnection | null = null;
+  private fast: DataConnection | null = null;
+  private connected = false;
+  private closed = false;
+  private abort: (() => void) | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private lastRx = 0;
+  private rtt = 0;
+  private sendFastLagged = withLag((b) => {
+    if (this.fast?.open) this.fast.send(b);
+  }, readLagConfig());
+
+  matchConfig: MatchConfig | null = null;
+
   private onConnected?: () => void;
   private onDisconnected?: () => void;
   private onError?: (error: Error) => void;
-  private latencyMeasurements: number[] = [];
-  private inputBuffer: any[] = [];
-  private ready: boolean = false;
+  private onFast?: (buf: ArrayBuffer) => void;
+  private onCtrlMsg?: (msg: CtrlMsg) => void;
 
-  async connect(roomCode: string): Promise<void> {
-    this.roomCode = roomCode;
-
+  connect(roomCode: string): Promise<void> {
+    clearNetlog();
     return new Promise((resolve, reject) => {
-      // Set connection timeout (increased for slow NAT traversal)
-      const connectionTimeout = setTimeout(() => {
-        console.error('[LAN Client] Connection timeout after 60 seconds');
-        if (this.peer) {
-          this.peer.destroy();
-          this.peer = null;
+      let settled = false;
+      let stage = 'signaling.open';
+      const fail = (message: string, silent = false) => {
+        if (settled) return;
+        settled = true;
+        if (silent) netlog('guest.abort', message);
+        clearTimeout(timeout);
+        this.abort = null;
+        this.destroy();
+        if (!silent) this.onError?.(new Error(message));
+        reject(new Error(message));
+      };
+      this.abort = () => fail('Cancelled', true);
+      const timeout = setTimeout(() => {
+        netlog('guest.timeout', `expired after 30000ms in stage=${stage}`);
+        fail('Connection timed out. The host may have left, or your network blocks direct connections.');
+      }, 30000);
+
+      const peer = new Peer({ config: rtcConfig() });
+      this.peer = peer;
+      const target = PEER_PREFIX + roomCode;
+      netlog('guest.peer.create', `target=${target}`);
+
+      peer.on('open', (id) => {
+        netlog('guest.peer.open', `id=${id}`);
+        stage = 'dc.ctrl.connecting';
+        // Two channels: reliable JSON control, then unreliable raw binary for game data.
+        netlog('guest.dc.connect', `label=ctrl target=${target}`);
+        const ctrl = peer.connect(target, { label: 'ctrl', reliable: true, serialization: 'json' });
+        if (!ctrl) {
+          netlog('guest.dc.error', 'label=ctrl connect returned null');
+          return fail('Could not start the connection.');
         }
-        reject(new Error('Connection timeout. Possible causes:\n• Not on same WiFi network\n• Firewall blocking connection\n• Host disconnected'));
-      }, 60000); // Increased from 30s to 60s
-
-      try {
-        console.log('[LAN Client] 🚀 Initializing PeerJS client...');
-        console.log('[LAN Client] Target room code:', roomCode);
-
-        // Create peer client with explicit configuration
-        this.peer = new Peer({
-          debug: 2, // Enable debug logging
-          config: {
-            iceServers: [
-              { urls: 'stun:stun.l.google.com:19302' },
-              { urls: 'stun:stun1.l.google.com:19302' },
-              { urls: 'stun:stun2.l.google.com:19302' },
-              { urls: 'stun:stun3.l.google.com:19302' },
-              { urls: 'stun:stun4.l.google.com:19302' }
-            ]
-          }
+        this.ctrl = ctrl;
+        attachRtcLogging(ctrl, 'guest');
+        ctrl.on('data', (d) => {
+          this.lastRx = performance.now();
+          this.handleCtrl(d as CtrlMsg);
         });
-
-        console.log('[LAN Client] ✓ PeerJS client created, waiting for signaling server connection...');
-
-        this.peer.on('open', (id) => {
-          Logger.debug(`[LAN Client] Peer initialized with ID: ${id}`);
-          Logger.debug(`[LAN Client] Attempting to connect to host: ${roomCode}`);
-          console.log(`[LAN Client] Starting WebRTC connection... (this may take 15-45 seconds)`);
-
-          // Connect to host using room code
-          this.connection = this.peer!.connect(roomCode, {
-            reliable: true,
-            serialization: 'json'
+        ctrl.on('error', (err) => {
+          netlog('guest.dc.error', `label=ctrl ${err.type}: ${err.message}`);
+          fail('Connection failed. Please try again.');
+        });
+        ctrl.on('close', () => {
+          netlog('guest.dc.close', 'label=ctrl');
+          this.lost();
+        });
+        ctrl.on('open', () => {
+          netlog('guest.dc.open', 'label=ctrl');
+          stage = 'dc.fast.connecting';
+          netlog('guest.dc.connect', `label=fast target=${target}`);
+          const fast = peer.connect(target, { label: 'fast', reliable: false, serialization: 'raw' });
+          if (!fast) {
+            netlog('guest.dc.error', 'label=fast connect returned null');
+            return fail('Could not start the connection.');
+          }
+          this.fast = fast;
+          attachRtcLogging(fast, 'guest');
+          fast.on('data', (d) => {
+            this.lastRx = performance.now();
+            const buf = toArrayBuffer(d);
+            if (buf) this.onFast?.(buf);
           });
-
-          if (!this.connection) {
-            clearTimeout(connectionTimeout);
-            console.error('[LAN Client] ❌ Failed to create connection object');
-            reject(new Error('Failed to initiate connection. Invalid room code?'));
-            return;
-          }
-
-          console.log('[LAN Client] ✓ Connection object created');
-          console.log('[LAN Client] ⏳ Waiting for WebRTC handshake...');
-          console.log('[LAN Client] Status: connection.open =', this.connection.open);
-          console.log('[LAN Client] Status: connection.peerConnection =', !!this.connection.peerConnection);
-
-          if (!this.connection) {
-            clearTimeout(connectionTimeout);
-            reject(new Error('Failed to create connection to host'));
-            return;
-          }
-
-          this.setupConnection(resolve, reject, connectionTimeout);
+          fast.on('error', (err) => {
+            netlog('guest.dc.error', `label=fast ${err.type}: ${err.message}`);
+            fail('Connection failed. Please try again.');
+          });
+          fast.on('close', () => {
+            netlog('guest.dc.close', 'label=fast');
+            this.lost();
+          });
+          fast.on('open', () => {
+            netlog('guest.dc.open', 'label=fast');
+            if (settled) return;
+            settled = true;
+            stage = 'connected';
+            clearTimeout(timeout);
+            this.abort = null;
+            this.connected = true;
+            this.lastRx = performance.now();
+            this.pingTimer = setInterval(() => {
+              if (performance.now() - this.lastRx > DEAD_AFTER_MS) {
+                netlog('guest.timeout', `host heartbeat expired after ${DEAD_AFTER_MS}ms`);
+                return this.lost();
+              }
+              this.sendCtrl({ t: 'ping', ts: performance.now() });
+            }, PING_MS);
+            netlog('guest.connected', `target=${target}`);
+            this.onConnected?.();
+            resolve();
+          });
         });
+      });
 
-        this.peer.on('error', (error) => {
-          clearTimeout(connectionTimeout);
-          console.error('[LAN Client] Peer error:', error);
-
-          let errorMessage = 'Failed to connect to host';
-          if (error.type === 'peer-unavailable') {
-            errorMessage = 'Host not found. Please check the room code.';
-          } else if (error.type === 'network') {
-            errorMessage = 'Network error. Please check your connection.';
-          } else if (error.type === 'server-error') {
-            errorMessage = 'PeerJS server error. Please try again later.';
-          }
-
-          if (this.onError) {
-            this.onError(new Error(errorMessage));
-          }
-          reject(new Error(errorMessage));
-        });
-
-        this.peer.on('disconnected', () => {
-          Logger.debug('[LAN Client] Peer disconnected from signaling server');
-          // Try to reconnect to signaling server
-          if (this.peer && !this.peer.destroyed) {
-            Logger.debug('[LAN Client] Attempting to reconnect to signaling server...');
-            this.peer.reconnect();
-          }
-        });
-      } catch (error) {
-        clearTimeout(connectionTimeout);
-        reject(error);
-      }
+      peer.on('error', (err) => {
+        netlog('guest.peer.error', `${err.type}: ${err.message}`);
+        fail(
+          err.type === 'peer-unavailable'
+            ? 'Room not found. Check the code and try again.'
+            : err.type === 'network' || err.type === 'server-error'
+              ? 'Could not reach the connection service. Try again in a moment.'
+              : 'Connection error. Please try again.'
+        );
+      });
+      peer.on('disconnected', (currentId) => {
+        netlog('guest.peer.disconnected', `id=${currentId} connected=${this.connected} destroyed=${peer.destroyed}`);
+        // Signaling is only needed for the handshake; once connected P2P carries on without it.
+        if (!this.connected && !peer.destroyed) peer.reconnect();
+      });
+      peer.on('close', () => {
+        netlog('guest.peer.close');
+      });
     });
   }
 
-  private setupConnection(resolve: () => void, reject: (error: any) => void, timeoutId: NodeJS.Timeout): void {
-    if (!this.connection) {
-      clearTimeout(timeoutId);
-      reject(new Error('Connection object not initialized'));
-      return;
-    }
-
-    // Add timeout for the connection establishment (increased for WebRTC NAT traversal)
-    const connectionEstablishTimeout = setTimeout(() => {
-      console.error('[LAN Client] Connection establishment timeout - WebRTC failed to connect');
-      if (this.connection && this.connection.open === false) {
-        reject(new Error('WebRTC connection failed. Try:\n• Ensure both devices are on same WiFi\n• Disable VPN if enabled\n• Check firewall settings'));
-      }
-    }, 45000); // Increased from 15s to 45s for slow NAT traversal
-
-    // Monitor ICE connection state if available
-    if (this.connection.peerConnection) {
-      const pc = this.connection.peerConnection;
-      console.log('[LAN Client] 🔍 Initial ICE connection state:', pc.iceConnectionState);
-
-      pc.addEventListener('iceconnectionstatechange', () => {
-        console.log('[LAN Client] 🔄 ICE connection state changed:', pc.iceConnectionState);
-        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
-          console.error('[LAN Client] ❌ ICE connection failed:', pc.iceConnectionState);
-        }
-      });
-
-      pc.addEventListener('icegatheringstatechange', () => {
-        console.log('[LAN Client] 🔄 ICE gathering state:', pc.iceGatheringState);
-      });
-
-      pc.addEventListener('icecandidate', (event) => {
-        if (event.candidate) {
-          console.log('[LAN Client] 🧊 ICE candidate found:', event.candidate.type);
-        } else {
-          console.log('[LAN Client] ✅ ICE candidate gathering complete');
-        }
-      });
-    }
-
-    this.connection.on('open', () => {
-      clearTimeout(timeoutId);
-      clearTimeout(connectionEstablishTimeout);
-      console.log(`[LAN Client] ✅ Successfully connected to host: ${this.roomCode}`);
-      Logger.debug(`[LAN Client] ✅ Successfully connected to host: ${this.roomCode}`);
-
-      if (this.onConnected) {
-        this.onConnected();
-      }
-
-      resolve();
-
-      // Start latency measurement
-      this.startLatencyMonitoring();
-    });
-
-    this.connection.on('data', (data) => {
-      this.handleMessage(data as LANMessage);
-    });
-
-    this.connection.on('close', () => {
-      clearTimeout(connectionEstablishTimeout);
-      Logger.debug('[LAN Client] Connection closed');
-      if (this.onDisconnected) {
-        this.onDisconnected();
-      }
-    });
-
-    this.connection.on('error', (error) => {
-      clearTimeout(timeoutId);
-      clearTimeout(connectionEstablishTimeout);
-      console.error('[LAN Client] Connection error:', error);
-
-      const errorMessage = 'Connection failed. Please check your network and try again.';
-      if (this.onError) {
-        this.onError(new Error(errorMessage));
-      }
-      reject(new Error(errorMessage));
-    });
+  private lost(): void {
+    if (!this.connected || this.closed) return;
+    this.closed = true;
+    this.destroy();
+    this.onDisconnected?.();
   }
 
-  private handleMessage(message: LANMessage): void {
-    switch (message.type) {
-      case 'init':
-        this.hostId = message.data.hostId;
-        Logger.debug(`[LAN Client] Initialized with host: ${this.hostId}`);
+  private handleCtrl(msg: CtrlMsg): void {
+    switch (msg?.t) {
+      case 'ping':
+        this.sendCtrl({ t: 'pong', ts: msg.ts });
         break;
-
-      case 'state':
-        if (this.onStateReceived) {
-          this.onStateReceived(message.data);
-        }
+      case 'pong': {
+        const sample = performance.now() - msg.ts;
+        this.rtt = this.rtt ? this.rtt * 0.7 + sample * 0.3 : sample;
         break;
-
-      case 'pong':
-        // Calculate latency
-        if (message.timestamp) {
-          const latency = Date.now() - message.timestamp;
-          this.latencyMeasurements.push(latency);
-
-          // Keep only last 10 measurements
-          if (this.latencyMeasurements.length > 10) {
-            this.latencyMeasurements.shift();
-          }
-
-          Logger.debug(`[LAN Client] Latency: ${latency}ms`);
-        }
-        break;
-
+      }
       case 'start':
-        Logger.debug('[LAN Client] Game starting');
+        this.matchConfig = { seed: msg.seed, settings: msg.settings };
+        this.onCtrlMsg?.(msg);
         break;
-
       default:
-        console.warn(`[LAN Client] Unknown message type: ${message.type}`);
+        this.onCtrlMsg?.(msg);
     }
   }
 
-  sendInput(input: any): void {
-    if (!this.ready) {
-      // Buffer inputs until ready
-      this.inputBuffer.push(input);
-      return;
-    }
+  sendCtrl(msg: CtrlMsg): void {
+    if (this.ctrl?.open) this.ctrl.send(msg);
+  }
 
-    if (this.connection && this.connection.open) {
-      this.send({
-        type: 'input',
-        data: input,
-        timestamp: Date.now()
-      });
-    }
+  sendFast(buf: ArrayBuffer): void {
+    this.sendFastLagged(buf);
   }
 
   sendReady(): void {
-    if (this.connection && this.connection.open) {
-      this.ready = true;
-      Logger.debug('[LAN Client] Sending ready signal to host');
-
-      this.send({
-        type: 'ready',
-        timestamp: Date.now()
-      });
-
-      // Flush buffered inputs
-      this.inputBuffer.forEach(input => {
-        this.send({
-          type: 'input',
-          data: input,
-          timestamp: Date.now()
-        });
-      });
-      this.inputBuffer = [];
-    }
+    this.sendCtrl({ t: 'ready' });
   }
 
-  private send(message: LANMessage): void {
-    if (this.connection && this.connection.open) {
-      try {
-        this.connection.send(message);
-      } catch (error) {
-        console.error('[LAN Client] Error sending message:', error);
-      }
-    }
-  }
-
-  private startLatencyMonitoring(): void {
-    // Send ping every 2 seconds
-    const pingInterval = setInterval(() => {
-      if (!this.connection || !this.connection.open) {
-        clearInterval(pingInterval);
-        return;
-      }
-
-      this.send({
-        type: 'ping',
-        timestamp: Date.now()
-      });
-    }, 2000);
-  }
-
-  getAverageLatency(): number {
-    if (this.latencyMeasurements.length === 0) return 0;
-
-    const sum = this.latencyMeasurements.reduce((a, b) => a + b, 0);
-    return Math.round(sum / this.latencyMeasurements.length);
+  getRtt(): number {
+    return Math.round(this.rtt);
   }
 
   isConnected(): boolean {
-    return this.connection !== null && this.connection.open;
+    return this.connected && !!this.ctrl?.open && !!this.fast?.open;
   }
 
-  getHostId(): string {
-    return this.hostId;
+  onConnect(cb: () => void): void {
+    this.onConnected = cb;
   }
-
-  onState(callback: (state: LANGameState) => void): void {
-    this.onStateReceived = callback;
+  onDisconnect(cb: () => void): void {
+    this.onDisconnected = cb;
   }
-
-  onConnect(callback: () => void): void {
-    this.onConnected = callback;
+  onErrorReceived(cb: (error: Error) => void): void {
+    this.onError = cb;
   }
-
-  onDisconnect(callback: () => void): void {
-    this.onDisconnected = callback;
+  onFastData(cb: (buf: ArrayBuffer) => void): void {
+    this.onFast = cb;
   }
-
-  onErrorReceived(callback: (error: Error) => void): void {
-    this.onError = callback;
+  onCtrl(cb: (msg: CtrlMsg) => void): void {
+    this.onCtrlMsg = cb;
   }
 
   destroy(): void {
-    Logger.debug('[LAN Client] Shutting down');
-
-    // Close connection
-    if (this.connection) {
-      this.connection.close();
-      this.connection = null;
-    }
-
-    // Destroy peer
-    if (this.peer) {
-      this.peer.destroy();
-      this.peer = null;
-    }
+    this.closed = true;
+    this.abort?.();
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = null;
+    const { ctrl, fast, peer } = this;
+    this.ctrl = this.fast = this.peer = null;
+    ctrl?.close();
+    fast?.close();
+    peer?.destroy();
   }
 }

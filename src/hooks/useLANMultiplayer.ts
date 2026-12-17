@@ -1,7 +1,7 @@
-import { Logger } from '@/lib/logging/Logger';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { LocalMultiplayerServer } from '../lib/socket/localServer';
 import { LocalMultiplayerClient } from '../lib/socket/localClient';
+import { useSettingsStore } from '../store/useSettingsStore';
 
 export type LANRole = 'host' | 'guest' | null;
 export type LANStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'disconnected';
@@ -16,239 +16,152 @@ export interface LANMultiplayerState {
   guestId: string | null;
 }
 
+const INITIAL: LANMultiplayerState = {
+  role: null,
+  status: 'idle',
+  roomCode: '',
+  error: null,
+  latency: 0,
+  isReady: false,
+  guestId: null,
+};
+
 export function useLANMultiplayer() {
-  const [state, setState] = useState<LANMultiplayerState>({
-    role: null,
-    status: 'idle',
-    roomCode: '',
-    error: null,
-    latency: 0,
-    isReady: false,
-    guestId: null
-  });
+  const [state, setState] = useState<LANMultiplayerState>(INITIAL);
 
   const serverRef = useRef<LocalMultiplayerServer | null>(null);
   const clientRef = useRef<LocalMultiplayerClient | null>(null);
   const latencyIntervalRef = useRef<number | null>(null);
 
-  // Start hosting
-  const startHosting = useCallback(async () => {
-    try {
-      setState(prev => ({
-        ...prev,
-        role: 'host',
-        status: 'connecting',
-        error: null
-      }));
-
-      const server = new LocalMultiplayerServer();
-      serverRef.current = server;
-
-      await server.startHosting();
-
-      const roomCode = server.getRoomCode();
-
-      setState(prev => ({
-        ...prev,
-        status: 'connected',
-        roomCode
-      }));
-
-      // Set up callbacks
-      server.onGuestJoined((guestId) => {
-        Logger.debug(`Guest joined: ${guestId}`);
-        setState(prev => ({
-          ...prev,
-          guestId
-        }));
-        // Don't set isReady yet - wait for explicit ready signal
-      });
-
-      server.onGuestLeft((guestId) => {
-        Logger.debug(`Guest left: ${guestId}`);
-        setState(prev => ({
-          ...prev,
-          isReady: false,
-          guestId: null
-        }));
-      });
-
-      // Set up ready callback
-      server.onGuestReady(() => {
-        Logger.debug('Guest is ready, triggering countdown');
-        setState(prev => ({
-          ...prev,
-          isReady: true
-        }));
-      });
-
-      return roomCode;
-    } catch (error) {
-      console.error('Error starting host:', error);
-      setState(prev => ({
-        ...prev,
-        status: 'error',
-        error: error instanceof Error ? error.message : 'Failed to start hosting'
-      }));
-      throw error;
-    }
-  }, []);
-
-  // Join game
-  const joinGame = useCallback(async (roomCode: string) => {
-    try {
-      setState(prev => ({
-        ...prev,
-        role: 'guest',
-        status: 'connecting',
-        roomCode,
-        error: null
-      }));
-
-      const client = new LocalMultiplayerClient();
-      clientRef.current = client;
-
-      // Set up callbacks before connecting
-      client.onConnect(() => {
-        Logger.debug('Connected to host');
-        setState(prev => ({
-          ...prev,
-          status: 'connected'
-          // Don't set isReady here - will be set by readyUp()
-        }));
-
-        // Start latency monitoring
-        latencyIntervalRef.current = window.setInterval(() => {
-          const avgLatency = client.getAverageLatency();
-          setState(prev => ({
-            ...prev,
-            latency: avgLatency
-          }));
-        }, 1000);
-      });
-
-      client.onDisconnect(() => {
-        Logger.debug('Disconnected from host');
-        setState(prev => ({
-          ...prev,
-          status: 'disconnected',
-          isReady: false
-        }));
-
-        // Clear latency monitoring
-        if (latencyIntervalRef.current !== null) {
-          clearInterval(latencyIntervalRef.current);
-          latencyIntervalRef.current = null;
-        }
-      });
-
-      client.onErrorReceived((error) => {
-        console.error('Client error:', error);
-        setState(prev => ({
-          ...prev,
-          status: 'error',
-          error: error.message
-        }));
-      });
-
-      // Attempt connection with timeout
-      const connectTimeout = new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error('Connection timeout')), 30000);
-      });
-
-      await Promise.race([
-        client.connect(roomCode),
-        connectTimeout
-      ]);
-
-    } catch (error) {
-      console.error('Error joining game:', error);
-
-      let errorMessage = 'Failed to connect';
-      if (error instanceof Error) {
-        if (error.message.includes('timeout')) {
-          errorMessage = 'Connection timed out. Host may have left or network issue.';
-        } else if (error.message.includes('not found')) {
-          errorMessage = 'Room code not found. Check the code and try again.';
-        } else {
-          errorMessage = error.message;
-        }
-      }
-
-      setState(prev => ({
-        ...prev,
-        status: 'error',
-        error: errorMessage
-      }));
-      throw error;
-    }
-  }, []);
-
-  // Disconnect
-  const disconnect = useCallback(() => {
-    // Clear latency monitoring
+  const stopLatency = () => {
     if (latencyIntervalRef.current !== null) {
       clearInterval(latencyIntervalRef.current);
       latencyIntervalRef.current = null;
     }
+  };
 
-    // Destroy server or client
-    if (serverRef.current) {
-      serverRef.current.destroy();
-      serverRef.current = null;
+  // Tear down any previous connection before starting a new one
+  const teardown = useCallback(() => {
+    stopLatency();
+    serverRef.current?.destroy();
+    clientRef.current?.destroy();
+    serverRef.current = null;
+    clientRef.current = null;
+  }, []);
+
+  // Start hosting
+  const startHosting = useCallback(async () => {
+    teardown();
+    const server = new LocalMultiplayerServer();
+    serverRef.current = server;
+    try {
+      setState({ ...INITIAL, role: 'host', status: 'connecting' });
+
+      server.onGuestJoined((guestId) => {
+        if (serverRef.current !== server) return;
+        setState((prev) => ({ ...prev, guestId }));
+      });
+      server.onGuestLeft(() => {
+        if (serverRef.current !== server) return;
+        setState((prev) => ({ ...prev, isReady: false, guestId: null, latency: 0 }));
+      });
+      server.onGuestReady(() => {
+        if (serverRef.current !== server) return;
+        // Announce seed + our gameplay settings so both sides play the same match
+        server.startMatch(useSettingsStore.getState());
+        setState((prev) => ({ ...prev, isReady: true }));
+      });
+
+      await server.startHosting();
+      if (serverRef.current !== server) return '';
+
+      const roomCode = server.getRoomCode();
+      setState((prev) => ({ ...prev, status: 'connected', roomCode }));
+
+      stopLatency();
+      latencyIntervalRef.current = window.setInterval(() => {
+        const latency = server.getRtt();
+        setState((prev) => (prev.latency === latency ? prev : { ...prev, latency }));
+      }, 1000);
+
+      return roomCode;
+    } catch (error) {
+      if (serverRef.current !== server) return '';
+      setState((prev) => ({
+        ...prev,
+        status: 'error',
+        error: error instanceof Error ? error.message : 'Failed to start hosting',
+      }));
+      throw error;
     }
+  }, [teardown]);
 
-    if (clientRef.current) {
-      clientRef.current.destroy();
-      clientRef.current = null;
+  // Join game
+  const joinGame = useCallback(async (roomCode: string) => {
+    teardown();
+    const client = new LocalMultiplayerClient();
+    clientRef.current = client;
+    try {
+      setState({ ...INITIAL, role: 'guest', status: 'connecting', roomCode });
+
+      client.onConnect(() => {
+        if (clientRef.current !== client) return;
+        setState((prev) => ({ ...prev, status: 'connected' }));
+        stopLatency();
+        latencyIntervalRef.current = window.setInterval(() => {
+          const latency = client.getRtt();
+          setState((prev) => (prev.latency === latency ? prev : { ...prev, latency }));
+        }, 1000);
+      });
+
+      client.onDisconnect(() => {
+        if (clientRef.current !== client) return;
+        stopLatency();
+        setState((prev) => ({ ...prev, status: 'disconnected', isReady: false }));
+      });
+
+      // client.connect() enforces its own timeout and rejects with a readable message
+      await client.connect(roomCode);
+    } catch (error) {
+      if (clientRef.current !== client) return;
+      setState((prev) => ({
+        ...prev,
+        status: 'error',
+        error: error instanceof Error ? error.message : 'Failed to connect',
+      }));
+      throw error;
     }
+  }, [teardown]);
 
-    setState({
-      role: null,
-      status: 'idle',
-      roomCode: '',
-      error: null,
-      latency: 0,
-      isReady: false,
-      guestId: null
-    });
-  }, []);
+  // Disconnect
+  const disconnect = useCallback(() => {
+    teardown();
+    setState(INITIAL);
+  }, [teardown]);
 
-  // Get server instance (for host)
-  const getServer = useCallback(() => {
-    return serverRef.current;
-  }, []);
+  // Hand the live connection to the game (the page owns it from here on)
+  const getServer = useCallback(() => serverRef.current, []);
+  const getClient = useCallback(() => clientRef.current, []);
 
-  // Get client instance (for guest)
-  const getClient = useCallback(() => {
-    return clientRef.current;
-  }, []);
-
-  // Signal ready (called after callbacks are set)
+  // Signal ready (guest tells the host it is connected and set up)
   const readyUp = useCallback(() => {
-    if (state.role === 'guest' && clientRef.current) {
-      Logger.debug('[useLANMultiplayer] Guest calling readyUp()');
-      clientRef.current.sendReady();
-      setState(prev => ({
-        ...prev,
-        isReady: true
-      }));
-    } else if (state.role === 'host') {
-      Logger.debug('[useLANMultiplayer] Host is already ready');
-      // Host is always ready once connected
-      setState(prev => ({
-        ...prev,
-        isReady: true
-      }));
+    if (state.role === 'guest') {
+      clientRef.current?.sendReady();
     }
+    setState((prev) => ({ ...prev, isReady: true }));
   }, [state.role]);
 
-  // Cleanup on unmount
+  // Cleanup on unmount, unless the connection was handed to the game
+  const handedOffRef = useRef(false);
+  const releaseConnection = useCallback(() => {
+    handedOffRef.current = true;
+  }, []);
   useEffect(() => {
     return () => {
-      disconnect();
+      if (!handedOffRef.current) teardown();
+      else stopLatency();
     };
-  }, [disconnect]);
+  }, [teardown]);
 
   return {
     state,
@@ -257,6 +170,7 @@ export function useLANMultiplayer() {
     disconnect,
     getServer,
     getClient,
-    readyUp
+    readyUp,
+    releaseConnection,
   };
 }

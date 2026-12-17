@@ -24,7 +24,6 @@ const GameCanvas = forwardRef<GameCanvasRef, GameCanvasProps>(
   ({ mode, settings, onGameOver }, ref) => {
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const gameRef = useRef<Game | null>(null);
-    const containerRef = useRef<HTMLDivElement>(null);
     const gameOverCallbackRef = useRef(onGameOver);
     const networkManagerRef = useRef<NetworkManager | null>(null);
 
@@ -38,7 +37,11 @@ const GameCanvas = forwardRef<GameCanvasRef, GameCanvasProps>(
     }, [onGameOver]);
 
     // Get responsive dimensions
-    const { scale, offsetX, offsetY } = useResponsiveCanvas();
+    const { containerRef, width, height, dpr, backingWidth, backingHeight } = useResponsiveCanvas();
+
+    useEffect(() => {
+      gameRef.current?.resize(width, height, dpr);
+    }, [width, height, dpr]);
 
     // Get game stats
     const getStats = useCallback((): GameStats => {
@@ -221,16 +224,15 @@ const GameCanvas = forwardRef<GameCanvasRef, GameCanvasProps>(
         ref={containerRef}
         className="fixed inset-0 flex items-center justify-center bg-black overflow-hidden"
       >
-        <div
-          style={{
-            transform: `scale(${scale})`,
-            transformOrigin: 'center center',
-          }}
-        >
+        <div className="border-2 border-[#333] shadow-[0_0_20px_rgba(255,0,85,0.3),0_0_40px_rgba(0,255,255,0.2)]">
           <canvas
             ref={canvasRef}
-            className="block border-2 border-[#333] shadow-[0_0_20px_rgba(255,0,85,0.3),0_0_40px_rgba(0,255,255,0.2)]"
+            width={backingWidth}
+            height={backingHeight}
+            className="block"
             style={{
+              width: `${width}px`,
+              height: `${height}px`,
               imageRendering: 'pixelated',
             }}
           />

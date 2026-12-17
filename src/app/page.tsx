@@ -5,19 +5,22 @@ import { useEffect, useRef, useCallback, useState, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { useGameStore } from '@/store/useGameStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
-import { useMultiplayerStore } from '@/store/useMultiplayerStore';
 import { useResponsiveCanvas, useIsMobile } from '@/hooks/useResponsiveCanvas';
 import { Game } from '@/engine/core/Game';
 import { Constants } from '@/engine/utils/Constants';
 import { Vector } from '@/engine/utils/Vector';
 import { MobileControls } from '@/components/mobile';
-import { MatchmakingScreen } from '@/components/menus/MatchmakingScreen';
 import { LANLobby } from '@/components/menus/LANLobby';
-import { getNetworkManager } from '@/engine/multiplayer/NetworkManager';
-import { createLANNetworkManager } from '@/engine/multiplayer/LANNetworkManager';
+import { OptionsMenu } from '@/components/menus/OptionsMenu';
+import {
+  createLANNetworkManager,
+  destroyLANNetworkManager,
+  type LANNetworkManager,
+} from '@/engine/multiplayer/LANNetworkManager';
 import type { LocalMultiplayerServer } from '@/lib/socket/localServer';
 import type { LocalMultiplayerClient } from '@/lib/socket/localClient';
 import type { AIDifficulty } from '@/engine/ai';
+import type { GameSettings } from '@/engine/core/Game';
 
 export default function HomePage() {
   return (
@@ -31,19 +34,19 @@ function GameContent() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
   const animationRef = useRef<number | null>(null);
-  const [showAIDifficultySelect, setShowAIDifficultySelect] = useState(false);
-  const [showMatchmaking, setShowMatchmaking] = useState(false);
-  const [showLANLobby, setShowLANLobby] = useState(false);
-  const [aiDifficulty, setAIDifficulty] = useState<AIDifficulty>('medium');
-  const [onlinePlayerName, setOnlinePlayerName] = useState('');
-  const [onlineControlScheme, setOnlineControlScheme] = useState<'wasd' | 'arrows'>('wasd');
-  const [displayScores, setDisplayScores] = useState({ p1: 0, p2: 0 });
-  const [lanServer, setLanServer] = useState<LocalMultiplayerServer | null>(null);
-  const [lanClient, setLanClient] = useState<LocalMultiplayerClient | null>(null);
-  const [isLanHost, setIsLanHost] = useState(false);
-
+  const netRef = useRef<LANNetworkManager | null>(null);
   const searchParams = useSearchParams();
-  const joinSessionId = searchParams.get('session');
+  const joinCode = searchParams.get('join') ?? '';
+  const [showAIDifficultySelect, setShowAIDifficultySelect] = useState(false);
+  const [showOnlineLobby, setShowOnlineLobby] = useState(() => /^\d{6}$/.test(joinCode)); // invite link opens the lobby
+  const [aiDifficulty, setAIDifficulty] = useState<AIDifficulty>('medium');
+  const [displayScores, setDisplayScores] = useState({ p1: 0, p2: 0 });
+  const [isOnlineHost, setIsOnlineHost] = useState(false);
+  const [rtt, setRtt] = useState(0);
+  const [rematchWaiting, setRematchWaiting] = useState(false);
+  const [peerWantsRematch, setPeerWantsRematch] = useState(false);
+  const [matchNonce, setMatchNonce] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const {
     currentScreen,
@@ -62,24 +65,15 @@ function GameContent() {
   // Get all settings from store
   const settingsStore = useSettingsStore();
 
-  // Get multiplayer store for player names
-  const { playerName: multiplayerPlayerName, opponentName } = useMultiplayerStore();
-
-  // Auto-join if session ID is present
-  useEffect(() => {
-    if (joinSessionId && !showMatchmaking && currentScreen === 'menu') {
-      setShowMatchmaking(true);
-    }
-  }, [joinSessionId, showMatchmaking, currentScreen]);
-
   const isMobile = useIsMobile();
-  const { width, height } = useResponsiveCanvas(
-    Constants.GAME_WIDTH,
-    Constants.GAME_HEIGHT,
-    20,
-    80, // Reserved for HUD
-    isMobile ? 200 : 0 // Reserved for mobile controls
-  );
+  const {
+    containerRef: canvasContainerRef,
+    width,
+    height,
+    dpr,
+    backingWidth,
+    backingHeight,
+  } = useResponsiveCanvas(Constants.GAME_WIDTH, Constants.GAME_HEIGHT, 6);
 
   // Game stats polling
   const pollGameStats = useCallback(() => {
@@ -87,6 +81,8 @@ function GameContent() {
       // Get scores from game engine (works for all modes including online)
       const currentScores = gameRef.current.getScores();
       setDisplayScores({ ...currentScores }); // Force new object for React comparison
+
+      if (netRef.current) setRtt(netRef.current.getRtt());
 
       updateStats({
         p1Health: gameRef.current.getP1Health(),
@@ -97,7 +93,7 @@ function GameContent() {
       animationRef.current = requestAnimationFrame(pollGameStats);
     } else if (gameRef.current?.state === 'gameover') {
       const p1Dead = gameRef.current.getP1Health() <= 0;
-      endGame(p1Dead ? 2 : 1);
+      endGame(gameRef.current.getWinner() ?? (p1Dead ? 2 : 1));
     }
   }, [updateStats, endGame]);
 
@@ -150,43 +146,29 @@ function GameContent() {
           ...gameSettings,
           aiDifficulty,
         });
-      } else if (mode === 'online') {
-        const networkManager = getNetworkManager();
-        gameRef.current = new Game(canvasRef.current, mode, {
-          ...gameSettings,
-          localPlayerControls: onlineControlScheme,
-        }, networkManager);
       } else if (mode === 'lan') {
-        // Create LAN network manager
-        const lanNetworkManager = isLanHost && lanServer
-          ? createLANNetworkManager('host', lanServer)
-          : !isLanHost && lanClient
-          ? createLANNetworkManager('guest', lanClient)
-          : null;
-
-        if (!lanNetworkManager) {
-          console.error('[LAN] Failed to create LAN network manager');
+        // Online (P2P): both sides play the host's gameplay settings and shared seed
+        const net = netRef.current;
+        const cfg = net?.getMatchConfig();
+        if (!net || !cfg) {
+          leaveOnline('Could not start the match. Please try again.');
           return;
         }
-
-        // Pass LAN network manager to Game constructor
-        // Game class will set up all callbacks internally (onInput, onStateUpdate)
         gameRef.current = new Game(
           canvasRef.current,
           mode,
-          {
-            ...gameSettings,
-            localPlayerControls: 'wasd', // Default for now, can be made configurable
-          },
-          undefined, // No online network manager
-          lanNetworkManager // Pass LAN network manager
+          { ...gameSettings, ...(cfg.settings as Partial<GameSettings>) },
+          undefined,
+          net,
+          cfg.seed
         );
-
-        // Note: DO NOT call lanNetworkManager.setCallbacks() here
-        // Game class already sets up all necessary callbacks in setupLANCallbacks()
-        console.log('[LAN] Game instance created, role:', isLanHost ? 'host' : 'guest');
       } else {
         gameRef.current = new Game(canvasRef.current, mode, gameSettings);
+      }
+
+      // Test hook: expose the running game in development builds only
+      if (process.env.NODE_ENV !== 'production') {
+        (window as unknown as { __game?: Game }).__game = gameRef.current;
       }
 
       gameRef.current.start();
@@ -198,7 +180,14 @@ function GameContent() {
         cancelAnimationFrame(animationRef.current);
       }
     };
-  }, [currentScreen, mode, aiDifficulty, onlineControlScheme, pollGameStats, settingsStore]);
+  }, [currentScreen, mode, aiDifficulty, matchNonce, pollGameStats, settingsStore]);
+
+  // Keep canvas backing store synced with container size and DPR
+  useEffect(() => {
+    if (currentScreen === 'playing') {
+      gameRef.current?.resize(width, height, dpr);
+    }
+  }, [currentScreen, width, height, dpr]);
 
   // Cleanup game on screen change
   useEffect(() => {
@@ -206,26 +195,33 @@ function GameContent() {
       gameRef.current.destroy();
       gameRef.current = null;
     }
-
-    // If we left online mode completely (back to menu), disconnect
-    if (currentScreen === 'menu' && mode === 'online') {
-      getNetworkManager().disconnect();
-    }
-
-    // If we left LAN mode, disconnect
-    if (currentScreen === 'menu' && mode === 'lan') {
-      if (lanServer) {
-        lanServer.destroy();
-        setLanServer(null);
-      }
-      if (lanClient) {
-        lanClient.destroy();
-        setLanClient(null);
-      }
-    }
   }, [currentScreen, mode]);
 
+  // Drop the online connection and return to the main menu
+  const leaveOnline = useCallback((message?: string) => {
+    destroyLANNetworkManager();
+    netRef.current = null;
+    gameRef.current?.destroy();
+    gameRef.current = null;
+    setRematchWaiting(false);
+    setPeerWantsRematch(false);
+    setRtt(0);
+    setShowOnlineLobby(false);
+    if (message) setNotice(message);
+    goToMainMenu();
+  }, [goToMainMenu]);
+
+  const handleLeave = () => {
+    if (mode === 'lan') leaveOnline();
+    else goToMainMenu();
+  };
+
   const handleRematch = () => {
+    if (mode === 'lan' && netRef.current) {
+      setRematchWaiting(true);
+      netRef.current.requestRematch(settingsStore);
+      return;
+    }
     if (gameRef.current) {
       gameRef.current.destroy();
       gameRef.current = null;
@@ -233,44 +229,44 @@ function GameContent() {
     startGame();
   };
 
-  const handleStartGame = (selectedMode: 'local' | 'ai' | 'online' | 'lan') => {
+  const handleStartGame = (selectedMode: 'local' | 'ai' | 'lan') => {
+    setNotice(null);
     if (selectedMode === 'ai') {
       setShowAIDifficultySelect(true);
       return;
     }
-    if (selectedMode === 'online') {
-      setShowMatchmaking(true);
-      return;
-    }
     if (selectedMode === 'lan') {
-      setShowLANLobby(true);
+      setShowOnlineLobby(true);
       return;
     }
     setMode(selectedMode);
     startGame();
   };
 
-  const handleOnlineMatchStart = (playerName: string, controls: 'wasd' | 'arrows') => {
-    setOnlinePlayerName(playerName);
-    setOnlineControlScheme(controls);
-    setShowMatchmaking(false);
-    setMode('online');
-    startGame();
+  const handleCancelLobby = () => {
+    setShowOnlineLobby(false);
   };
 
-  const handleCancelMatchmaking = () => {
-    setShowMatchmaking(false);
-  };
-
-  const handleCancelLANLobby = () => {
-    setShowLANLobby(false);
-  };
-
-  const handleLANGameStart = (isHost: boolean, server: LocalMultiplayerServer | null, client: LocalMultiplayerClient | null) => {
-    setShowLANLobby(false);
-    setIsLanHost(isHost);
-    setLanServer(server);
-    setLanClient(client);
+  const handleOnlineGameStart = (isHost: boolean, server: LocalMultiplayerServer | null, client: LocalMultiplayerClient | null) => {
+    const link = isHost ? server : client;
+    if (!link) return;
+    const net = createLANNetworkManager(isHost ? 'host' : 'guest', link);
+    netRef.current = net;
+    net.setCallbacks({
+      // Host or guest: a (re)match is starting with a fresh seed
+      onStart: () => {
+        setRematchWaiting(false);
+        setPeerWantsRematch(false);
+        gameRef.current?.destroy();
+        gameRef.current = null;
+        setMatchNonce((n) => n + 1);
+        startGame();
+      },
+      onRematch: () => setPeerWantsRematch(true),
+      onConnectionLost: () => leaveOnline('Opponent disconnected.'),
+    });
+    setIsOnlineHost(isHost);
+    setShowOnlineLobby(false);
     setMode('lan');
     startGame();
   };
@@ -291,23 +287,13 @@ function GameContent() {
 
   // Main Menu Screen
   if (currentScreen === 'menu') {
-    // LAN Lobby
-    if (showLANLobby) {
+    // Online lobby (host / join by code or invite link)
+    if (showOnlineLobby) {
       return (
         <LANLobby
-          onBack={handleCancelLANLobby}
-          onGameStart={handleLANGameStart}
-        />
-      );
-    }
-
-    // Online Matchmaking
-    if (showMatchmaking) {
-      return (
-        <MatchmakingScreen
-          onCancel={handleCancelMatchmaking}
-          onMatchStart={handleOnlineMatchStart}
-          joinSessionId={joinSessionId}
+          onBack={handleCancelLobby}
+          onGameStart={handleOnlineGameStart}
+          initialCode={joinCode}
         />
       );
     }
@@ -361,31 +347,24 @@ function GameContent() {
 
         <div className="flex flex-col gap-4 w-full max-w-xs">
           <button
-            onClick={() => handleStartGame('local')}
-            className="px-8 py-4 text-xl font-bold border-2 border-[#ff0055] text-white rounded-full hover:bg-[#ff0055] hover:shadow-[0_0_30px_#ff0055] transition-all duration-200 uppercase tracking-wider"
-          >
-            Local 2-Player
-          </button>
-
-          <button
             onClick={() => handleStartGame('ai')}
             className="px-8 py-4 text-xl font-bold border-2 border-[#00ffff] text-white rounded-full hover:bg-[#00ffff] hover:text-black hover:shadow-[0_0_30px_#00ffff] transition-all duration-200 uppercase tracking-wider"
           >
-            VS Computer
+            Play vs AI
           </button>
 
           <button
-            onClick={() => handleStartGame('online')}
-            className="px-8 py-4 text-xl font-bold border-2 border-purple-500 text-white rounded-full hover:bg-purple-500 hover:shadow-[0_0_30px_rgba(168,85,247,0.5)] transition-all duration-200 uppercase tracking-wider"
+            onClick={() => handleStartGame('local')}
+            className="px-8 py-4 text-xl font-bold border-2 border-[#ff0055] text-white rounded-full hover:bg-[#ff0055] hover:shadow-[0_0_30px_#ff0055] transition-all duration-200 uppercase tracking-wider"
           >
-            Online Battle
+            Local 2 Players
           </button>
 
           <button
             onClick={() => handleStartGame('lan')}
-            className="px-8 py-4 text-xl font-bold border-2 border-green-500 text-white rounded-full hover:bg-green-500 hover:shadow-[0_0_30px_rgba(34,197,94,0.5)] transition-all duration-200 uppercase tracking-wider"
+            className="px-8 py-4 text-xl font-bold border-2 border-purple-500 text-white rounded-full hover:bg-purple-500 hover:shadow-[0_0_30px_rgba(168,85,247,0.5)] transition-all duration-200 uppercase tracking-wider"
           >
-            LAN Multiplayer
+            Online
           </button>
 
           <button
@@ -399,32 +378,34 @@ function GameContent() {
         <div className="mt-12 text-gray-500 text-center text-sm">
           <p className="mb-1">Player 1: WASD + SPACE</p>
           <p>Player 2: Arrows + ENTER</p>
+          <p className="mt-1">Online: WASD + SPACE</p>
         </div>
+
+        {notice && (
+          <button
+            onClick={() => setNotice(null)}
+            className="mt-6 px-4 py-2 text-sm text-red-300 border border-red-500/60 rounded-lg hover:bg-red-500/10 transition-all"
+          >
+            {notice} (dismiss)
+          </button>
+        )}
       </div>
     );
   }
 
-  // Options Screen (placeholder)
+  // Options Screen
   if (currentScreen === 'options') {
-    return (
-      <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4">
-        <h2 className="text-3xl font-bold mb-8 text-white">Options</h2>
-        <p className="text-gray-400 mb-8">Settings coming soon...</p>
-        <button
-          onClick={goToMainMenu}
-          className="px-6 py-3 border-2 border-white text-white rounded-full hover:bg-white hover:text-black transition-all"
-        >
-          Back to Menu
-        </button>
-      </div>
-    );
+    return <OptionsMenu onBack={goToMainMenu} />;
   }
 
   // Game Over Screen
   if (currentScreen === 'gameover') {
-    const winnerName = lastWinner === 1
-      ? 'YOU WIN'
-      : (mode === 'ai' ? 'CPU WINS' : 'BLUE WINS');
+    const myId = isOnlineHost ? 1 : 2;
+    const winnerName = mode === 'lan'
+      ? (lastWinner === myId ? 'YOU WIN' : 'YOU LOSE')
+      : lastWinner === 1
+        ? 'YOU WIN'
+        : (mode === 'ai' ? 'CPU WINS' : 'BLUE WINS');
 
     return (
       <div className="min-h-screen bg-[#050505] flex flex-col items-center justify-center p-4">
@@ -448,18 +429,25 @@ function GameContent() {
             <span className="text-[#00ffff]">{scores.p2}</span>
           </div>
 
+          {mode === 'lan' && (rematchWaiting || peerWantsRematch) && (
+            <p className="text-gray-400 mb-4">
+              {rematchWaiting ? 'Waiting for opponent...' : 'Opponent wants a rematch'}
+            </p>
+          )}
+
           <div className="flex gap-4 justify-center flex-wrap">
             <button
               onClick={handleRematch}
-              className="px-8 py-4 text-xl font-bold border-2 border-white text-white rounded-full hover:bg-white hover:text-black transition-all uppercase"
+              disabled={rematchWaiting}
+              className="px-8 py-4 text-xl font-bold border-2 border-white text-white rounded-full hover:bg-white hover:text-black transition-all uppercase disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Rematch
             </button>
             <button
-              onClick={goToMainMenu}
+              onClick={handleLeave}
               className="px-8 py-4 text-xl font-bold border-2 border-gray-500 text-gray-400 rounded-full hover:border-white hover:text-white transition-all uppercase"
             >
-              Menu
+              Main Menu
             </button>
           </div>
         </div>
@@ -468,15 +456,20 @@ function GameContent() {
   }
 
   // Playing Screen
+  const p2InputPlayer = mode === 'lan' && !isOnlineHost ? 1 : 2;
+
   return (
-    <div className="min-h-screen max-h-screen bg-[#050505] flex flex-col overflow-hidden">
+    <div className="h-dvh w-screen bg-[#050505] flex flex-col overflow-hidden">
       {/* HUD */}
-      <div className="w-full px-4 py-2 flex justify-between items-center shrink-0" style={{ height: '80px' }}>
+      <div
+        className="w-full px-3 md:px-4 py-1 md:py-2 flex justify-between items-center shrink-0"
+        style={{ height: isMobile ? '56px' : '80px' }}
+      >
         <div className="text-left">
-          <div className="text-[#ff0055] font-bold text-sm mb-1">
-            {mode === 'online' ? (multiplayerPlayerName || 'PLAYER 1') : 'PLAYER 1'}
+          <div className="text-[#ff0055] font-bold text-xs md:text-sm mb-0.5 md:mb-1">
+            {mode === 'lan' ? (isOnlineHost ? 'YOU' : 'OPPONENT') : 'PLAYER 1'}
           </div>
-          <div className="w-32 md:w-48 h-4 bg-black border border-[#ff0055] rounded overflow-hidden">
+          <div className="w-28 md:w-48 h-3 md:h-4 bg-black border border-[#ff0055] rounded overflow-hidden">
             <div
               className="h-full bg-gradient-to-r from-[#88002d] to-[#ff0055] transition-all duration-200"
               style={{ width: `${currentStats.p1Health}%` }}
@@ -484,26 +477,30 @@ function GameContent() {
           </div>
         </div>
 
-        <div className="text-center">
-          <div className="text-2xl font-bold">
+        <div className="text-center leading-tight">
+          <div className="text-xl md:text-2xl font-bold">
             <span className="text-[#ff0055]">{displayScores.p1}</span>
             <span className="text-white mx-2">-</span>
             <span className="text-[#00ffff]">{displayScores.p2}</span>
           </div>
-          <div className={`text-sm ${currentStats.suddenDeath ? 'text-red-500 animate-pulse font-bold' : 'text-gray-400'}`}>
+          <div className={`text-xs md:text-sm ${currentStats.suddenDeath ? 'text-red-500 animate-pulse font-bold' : 'text-gray-400'}`}>
             {currentStats.suddenDeath ? 'SUDDEN DEATH!' : `Time: ${formatTime(currentStats.elapsedTime)}`}
+          </div>
+          <div className="text-[11px] md:text-xs text-gray-500 flex items-center justify-center gap-3">
+            {mode === 'lan' && <span>Ping: {rtt} ms</span>}
+            <button onClick={handleLeave} className="hover:text-white transition-colors uppercase">Leave</button>
           </div>
         </div>
 
         <div className="text-right">
-          <div className="text-[#00ffff] font-bold text-sm mb-1">
+          <div className="text-[#00ffff] font-bold text-xs md:text-sm mb-0.5 md:mb-1">
             {mode === 'ai'
               ? `CPU (${aiDifficulty.charAt(0).toUpperCase()})`
-              : mode === 'online'
-                ? (opponentName || 'PLAYER 2')
+              : mode === 'lan'
+                ? (isOnlineHost ? 'OPPONENT' : 'YOU')
                 : 'PLAYER 2'}
           </div>
-          <div className="w-32 md:w-48 h-4 bg-black border border-[#00ffff] rounded overflow-hidden">
+          <div className="w-28 md:w-48 h-3 md:h-4 bg-black border border-[#00ffff] rounded overflow-hidden">
             <div
               className="h-full bg-gradient-to-r from-[#008888] to-[#00ffff] transition-all duration-200"
               style={{ width: `${currentStats.p2Health}%` }}
@@ -512,23 +509,7 @@ function GameContent() {
         </div>
       </div>
 
-      {/* Game Canvas - Responsive - Centered */}
-      <div className="flex-1 flex items-center justify-center overflow-hidden">
-        <canvas
-          ref={canvasRef}
-          width={Constants.GAME_WIDTH}
-          height={Constants.GAME_HEIGHT}
-          className="border-2 border-gray-700 shadow-[0_0_30px_rgba(0,255,255,0.1)]"
-          style={{
-            width: `${width}px`,
-            height: `${height}px`,
-            maxWidth: '100%',
-            maxHeight: '100%',
-          }}
-        />
-      </div>
-
-      {/* Mobile Controls */}
+      {/* Game Canvas + Mobile Controls */}
       <MobileControls
         onP1Move={(vector: Vector) => {
           gameRef.current?.getInputManager().setJoystickMovement(1, vector);
@@ -543,23 +524,45 @@ function GameContent() {
           gameRef.current?.getInputManager().setShootButton(1, false);
         }}
         onP2Move={(vector: Vector) => {
-          gameRef.current?.getInputManager().setJoystickMovement(2, vector);
+          gameRef.current?.getInputManager().setJoystickMovement(p2InputPlayer, vector);
         }}
         onP2MoveEnd={() => {
-          gameRef.current?.getInputManager().resetJoystick(2);
+          gameRef.current?.getInputManager().resetJoystick(p2InputPlayer);
         }}
         onP2ShootStart={() => {
-          gameRef.current?.getInputManager().setShootButton(2, true);
+          gameRef.current?.getInputManager().setShootButton(p2InputPlayer, true);
         }}
         onP2ShootEnd={() => {
-          gameRef.current?.getInputManager().setShootButton(2, false);
+          gameRef.current?.getInputManager().setShootButton(p2InputPlayer, false);
         }}
         p1Reloading={false}
         p2Reloading={false}
         p1ChargeLevel={0}
         p2ChargeLevel={0}
-        isOnlineMode={mode === 'online'}
-      />
+        isOnlineMode={mode === 'lan'}
+        singlePlayer={mode !== 'local'}
+        localPlayer={mode === 'lan' && !isOnlineHost ? 2 : 1}
+      >
+        <div
+          ref={canvasContainerRef}
+          className="flex-1 min-w-0 min-h-0 self-stretch flex items-center justify-center overflow-hidden"
+        >
+          <div className="border-2 border-gray-700 shadow-[0_0_30px_rgba(0,255,255,0.1)]">
+            <canvas
+              ref={(el) => {
+                canvasRef.current = el;
+                if (el) gameRef.current?.setCanvas(el);
+              }}
+              width={backingWidth}
+              height={backingHeight}
+              style={{
+                width: `${width}px`,
+                height: `${height}px`,
+              }}
+            />
+          </div>
+        </div>
+      </MobileControls>
     </div>
   );
 }
